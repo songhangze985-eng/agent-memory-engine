@@ -83,7 +83,20 @@ def ingest_conversational_turn(
     )
     turn_id = int(res["turn_id"])
 
-    # Always write cold L0 .jsonl.gz archive (zero L0 vectorization)
+    # Index verbatim raw turn vector (with deterministic stems/speaker/dates) for first-class hybrid RRF recall
+    episodes.index_turn_vector(
+        turn_id,
+        text,
+        embedder=getattr(engine.store, "embedder", None),
+        user_id=user_id,
+        agent_id=agent_id,
+        session_id=session_id,
+        scope_key=scope_key,
+        speaker=speaker or role,
+        mention_time=now if mention is None else mention,
+    )
+
+    # Always write cold L0 .jsonl.gz archive (zero L0 cold vectorization)
     rec = episodes.append_cold(
         turn_id=turn_id,
         user_id=user_id,

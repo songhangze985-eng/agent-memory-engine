@@ -236,6 +236,7 @@ def coverage_first_session_pack(
 
     # 3. Fill remaining Top-10 slots (#6..#10) preferring distinct sessions (max 2 per session first)
     expanded_q = expand_category_stems(q_content)
+    score_floor = 0.65 * float(pool[min(5, len(pool) - 1)].get("fused_rrf_score") or 0.0)
     for max_per_session in (2, 99):
         if len(chosen) >= 10:
             break
@@ -246,6 +247,8 @@ def coverage_first_session_pack(
                 continue
             sid = str(fact.get("session_id") or "")
             if sid and session_counts.get(sid, 0) >= max_per_session:
+                continue
+            if max_per_session == 2 and score_floor > 0 and float(fact.get("fused_rrf_score") or 0.0) < score_floor:
                 continue
             # Prefer facts that actually overlap expanded query terms when promoting from deeper tail
             if max_per_session == 2 and fact.get("graph_enumerated"):

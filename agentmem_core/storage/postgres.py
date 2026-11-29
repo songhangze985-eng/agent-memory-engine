@@ -429,9 +429,14 @@ class PostgresStore(SQLiteStore):
         return self._search_results(sorted(hits, key=lambda row: (row["bm25_score"], row["id"]))[:top_n], scope, ids_only)
 
     def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None, top_n=40):
-        """Zero-vector L0 episode fallback: lexical search over ``raw_turns_fts`` on PostgreSQL."""
-        terms = list(dict.fromkeys(tokenize_for_fts(query).split()))
-        terms = [term for term in terms if term not in _FTS_STOP] or terms
+        """First-class turn-level lexical search over ``raw_turns_fts`` on PostgreSQL."""
+        from agentmem_core.linguistics import stem_features
+        from agentmem_core.storage.sqlite import _TURN_FTS_STOP
+
+        stems = stem_features(query or "")
+        ext = f"{query} {' '.join(stems)}" if stems else (query or "")
+        terms = list(dict.fromkeys(tokenize_for_fts(ext).split()))
+        terms = [term for term in terms if term not in _TURN_FTS_STOP] or terms
         if not terms or top_n <= 0:
             return []
         scope = (user_id, agent_id, session_id)

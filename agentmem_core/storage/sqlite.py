@@ -13,9 +13,10 @@ from pathlib import Path
 import numpy as np
 
 from agentmem_core.anchors import turn_context
-
+from agentmem_core.chrono import resolve_temporal_spans
 from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.lifecycle import DAY, PROTECTED, content_hash, explicit_preference, is_constraint, is_taboo
+from agentmem_core.linguistics import index_text, stem_features
 from agentmem_core.textutil import (ensure_step_tags, estimate_tokens, merge_step_ids, normalize_entity,
                                 step_ids_in, strip_step_tags, tokenize_for_fts)
 from agentmem_core.storage.base import DEFAULT_SCOPE, IDS as _IDS, SCOPES, scope_where as _scope_where
@@ -25,6 +26,13 @@ from agentmem_core.storage.workspace import WorkspaceStore
 from agentmem_core.vector import HashedTfidfEmbedder, normalize_vectors
 
 _FTS_STOP = frozenset("a an the is was were am are be to of in it at on with for and or i my me you your we our what which when where how who".split())
+_TURN_FTS_STOP = frozenset(
+    "a an the is are was were be been being have has had do does did will would could should "
+    "to of in for on with at by from it its this that these those "
+    "i me my we us our you your he him his she her they them their "
+    "what which who whom whose".split()
+)
+_GENERIC_TURN_SPEAKERS = frozenset({"user", "assistant", "system", "agent", "tool", ""})
 FTS_TOKENIZER = "unicode61 tokenchars '._-/@#+:'"
 
 _SCHEMA = """
@@ -313,13 +321,18 @@ class SQLiteStore(Chronicle, WorkspaceStore):
         stamp = time.time() if timestamp is None else timestamp
         steps = step_ids_in(text)
         tokens = estimate_tokens(text)
+        eff_mention = mention_time if mention_time is not None else (event_ts if event_ts is not None else stamp)
+        sp = speaker.strip() if (speaker and speaker.strip().casefold() not in _GENERIC_TURN_SPEAKERS) else None
+        clean_for_idx = strip_step_tags(text or "")
+        spans = resolve_temporal_spans(clean_for_idx, eff_mention) if (clean_for_idx and eff_mention is not None) else ()
+        fts_source = index_text(clean_for_idx, sp, spans) if clean_for_idx else (text or "")
         with self.transaction():
             cursor = self.conn.execute("""INSERT INTO raw_turns(user_id,agent_id,session_id,role,text,step_tag,event_ts,ingest_ts,token_count,extraction_state,speaker,mention_time)
                                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                                        (*scope, role, text, steps[0] if steps else None,
                                         stamp if event_ts is None else event_ts, stamp if ingest_ts is None else ingest_ts, tokens, extraction_state, speaker,
                                         mention_time))
-            self.conn.execute("INSERT INTO raw_turns_fts(rowid,fts_tokens) VALUES (?,?)", (cursor.lastrowid, tokenize_for_fts(text)))
+            self.conn.execute("INSERT INTO raw_turns_fts(rowid,fts_tokens) VALUES (?,?)", (cursor.lastrowid, tokenize_for_fts(fts_source)))
             self.conn.execute("""INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE
                                  SET value=CAST(meta.value AS INTEGER)+CAST(excluded.value AS INTEGER)""",
                               (_history_key(scope), str(tokens)))
@@ -996,9 +1009,11 @@ class SQLiteStore(Chronicle, WorkspaceStore):
         return self._search_results(sorted(hits, key=lambda hit: (hit["bm25_score"], hit["id"]))[:top_n], scope, ids_only)
 
     def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None, top_n=40):
-        """Zero-vector L0 episode fallback: BM25 search directly over ``raw_turns_fts``."""
-        terms = list(dict.fromkeys(tokenize_for_fts(query).split()))
-        terms = [term for term in terms if term not in _FTS_STOP] or terms
+        """First-class turn-level BM25 search directly over ``raw_turns_fts``."""
+        stems = stem_features(query or "")
+        ext = f"{query} {' '.join(stems)}" if stems else (query or "")
+        terms = list(dict.fromkeys(tokenize_for_fts(ext).split()))
+        terms = [term for term in terms if term not in _TURN_FTS_STOP] or terms
         if not terms or top_n <= 0:
             return []
         scope = (user_id, agent_id, session_id)
