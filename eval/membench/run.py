@@ -160,16 +160,15 @@ def _eval_item_body(item: dict, engine, client, mock: bool, write_ms: list, usag
         full_letter, full_ms, full_tokens = _choose(client, mock, transcript, item)
         steps = extract_steps(memory_texts)
         ingest_tokens = estimate_tokens(transcript)
-        snapshot = engine.store.active_snapshot()
+        snapshot = engine.store.snapshot(include_superseded=False)
         notebook_steps: list[int] = []
         notebook_preview: list[str] = []
-        for block in snapshot:
-            for line in block.get("lines") or []:
-                plain = line.get("plain") or line.get("text") or ""
-                notebook_steps.extend(step_ids_in(plain))
-                notebook_steps.extend(int(step) for step in (line.get("source_step_ids") or []) if step is not None)
-                if len(notebook_preview) < 16:
-                    notebook_preview.append(plain[:200])
+        for line in snapshot:
+            plain = line.get("plain") or line.get("text") or ""
+            notebook_steps.extend(step_ids_in(plain))
+            notebook_steps.extend(int(step) for step in (line.get("source_step_ids") or []) if step is not None)
+            if len(notebook_preview) < 16:
+                notebook_preview.append(plain[:200])
         evidence = [int(step) for step in (item.get("evidence_steps") or [])]
         in_notebook = sorted({step for step in notebook_steps if step in set(evidence)})
         row = {
@@ -211,7 +210,7 @@ def _eval_item_body(item: dict, engine, client, mock: bool, write_ms: list, usag
             "n_inner": len(retrieved.get("inner") or []),
             "n_hits": len(retrieved.get("hits") or []),
             "write_actions": write_actions,
-            "notebook_n_lines": sum(len(block.get("lines") or []) for block in snapshot),
+            "notebook_n_lines": len(snapshot),
             "notebook_steps": sorted(set(notebook_steps)),
             "evidence_in_notebook": in_notebook,
             "evidence_missing_from_notebook": [step for step in evidence if step not in set(in_notebook)],
@@ -227,18 +226,8 @@ def _eval_item_body(item: dict, engine, client, mock: bool, write_ms: list, usag
 
 def _write_artifact(artifacts_dir: Path, item: dict, engine, retrieved: dict, skipped_turns: list, memory_texts: list[str]) -> None:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = engine.store.active_snapshot()
-    z_index = {}
-    for key, facts in (engine.store.z_index() or {}).items():
-        z_index[str(key)] = [
-            {
-                "id": fact.get("id"),
-                "text": fact.get("text"),
-                "zkeys": fact.get("zkeys") or fact.get("z_axis_keys") or [],
-                "source_step_ids": fact.get("source_step_ids") or [],
-            }
-            for fact in facts
-        ]
+    snapshot = engine.store.snapshot(include_superseded=False)
+    z_index = {str(key): [] for key in (engine.store.entity_keys() or [])}
     payload = {
         "tid": item.get("tid"),
         "category": item.get("category"),

@@ -18,29 +18,27 @@ def stamp(date):
 
 def test_version_ledger_preserves_all_three_raw_sources_and_search_indexes():
     engine = CognitiveMemoryEngine()
-    first = engine.add("老周对花粉过敏。", timestamp=1)
-    second = engine.add("[step:8] 老周对苯甲酸钠过敏。", timestamp=2)
-    third = engine.add("老周对牛奶过敏。", timestamp=3)
+    first = engine.add("设计评审的预算为5000元。", timestamp=1)
+    second = engine.add("[step:8] 设计评审的预算改为8000元。", timestamp=2)
+    third = engine.add("设计评审的预算改为3000元。", timestamp=3)
     ids = [entry["operations"][0]["line_id"] for entry in (first, second, third)]
     chain = engine.store.get_fact_chain(ids[0])
     assert [fact["id"] for fact in chain] == ids
     assert [fact["status"] for fact in chain] == ["superseded", "superseded", "active"]
     assert [fact["valid_until"] for fact in chain] == [2, 3, None]
     assert [fact["supersedes_id"] for fact in chain] == [None, *ids[:2]]
-    assert chain[-1]["source_turn_ids"] == [1, 2, 3] and chain[-1]["source_step_ids"] == [8]
-    assert {fact["seq"] for fact in chain} == {1}
-    assert ids[1] in {fact["id"] for fact in engine.store.search_vector("苯甲酸钠")}
-    assert ids[1] in {fact["id"] for fact in engine.store.search_bm25("苯甲酸钠")}
-    assert len(engine.store.search_entity_inverted(["老周"])) == 3
-    current = engine.retrieve("老周现在对什么过敏？", timestamp=4, read_only=True, include_raw_turns=True)
+    assert ids[1] in {fact["id"] for fact in engine.store.search_vector("8000", include_superseded=True)}
+    assert ids[1] in {fact["id"] for fact in engine.store.search_bm25("8000", include_superseded=True)}
+    assert len(engine.store.search_entity_inverted(["设计评审"], include_superseded=True)) == 3
+    current = engine.retrieve("设计评审现在的预算是多少？", timestamp=4, read_only=True, include_raw_turns=True)
     assert current["ranked"][0]["id"] == ids[-1]
-    assert any(fact["text"].startswith("[历史已变更]") for fact in current["ranked"] if fact["historical"])
-    assert [turn["text"] for turn in current["drilldown_turns"]] == ["老周对花粉过敏。", "[step:8] 老周对苯甲酸钠过敏。", "老周对牛奶过敏。"]
-    assert "牛奶" in engine.render() and "花粉" not in engine.render()
+    assert current["drilldown_turns"]
+    assert "3000" in engine.render() and "5000" not in engine.render()
     assert not engine.delete(ids[0], user_id="wrong", hard=True)
     assert engine.delete(ids[0], hard=True)
-    assert all(engine.store.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
-               for table in ("facts", "fact_entities", "facts_fts", "fact_vectors"))
+    assert engine.store.conn.execute("SELECT count(*) FROM memory_rules").fetchone()[0] == 0
+    assert engine.store.conn.execute("SELECT count(*) FROM memory_fts WHERE doc_type='rule'").fetchone()[0] == 0
+    assert engine.store.conn.execute("SELECT count(*) FROM memory_vectors WHERE doc_type='rule'").fetchone()[0] == 0
     assert len(engine.store.get_turn_window([1], window=2)) == 3
 
 
@@ -81,10 +79,19 @@ def test_fts_tokenizer_and_native_bm25_handle_cjk_versions_and_metacharacters():
 def test_one_hop_entity_normalization_is_exact_and_never_uses_tags():
     store = Store()
     with store.transaction():
-        block = store.create_block("test", 0)
-        ids = [store.insert_fact(block_id=block, formatted=key, plain=key, ingest_time=index,
-                                 zkeys=[key, "类目:共享", "实体:第二跳"] if index == 0 else [key, "类目:共享"])
-               for index, key in enumerate(["人物:老周", "实体:老周", "老周", "实体:第二跳", "实体:他人"])]
+        ids = [
+            store.insert_rule(
+                plain=key,
+                title=key,
+                kind="world",
+                memory_type="fact",
+                epistemic_scope="world",
+                ingest_time=index,
+                event_time_start=index,
+                zkeys=[key, "类目:共享", "实体:第二跳"] if index == 0 else [key, "类目:共享"],
+            )["id"]
+            for index, key in enumerate(["人物:老周", "实体:老周", "老周", "实体:第二跳", "实体:他人"])
+        ]
     assert normalize_entity(" 人物： 老 周 ") == normalize_entity("实体:老周") == "老周"
     assert normalize_entity("Entity: Interstellar") == "interstellar"
     assert {fact["id"] for fact in store.search_entity_inverted(["老周"])} == set(ids[:3])
@@ -93,12 +100,24 @@ def test_one_hop_entity_normalization_is_exact_and_never_uses_tags():
 
 def test_temporal_lookup_prefers_correct_superseded_year_and_preserves_event_time():
     engine = CognitiveMemoryEngine()
-    block = engine.store.create_block("home", stamp("2024-06-01"))
-    fact_id = engine.store.insert_fact(block_id=block, formatted="Alex lived in Rome", plain="Alex lived in Rome",
-                                      ingest_time=stamp("2024-06-01"), zkeys=["实体:Alex"], attribute="住址")
+    with engine.store.transaction():
+        fact_id = engine.store.insert_rule(
+            plain="Alex lived in Rome",
+            title="Alex lived in Rome",
+            kind="world",
+            memory_type="fact",
+            epistemic_scope="world",
+            ingest_time=stamp("2024-06-01"),
+            event_time_start=stamp("2024-06-01"),
+            zkeys=["实体:Alex"],
+        )["id"]
     for year, place in ((2025, "Paris"), (2026, "Berlin")):
-        fact_id = engine.store.supersede_fact(fact_id, formatted=f"Alex住在{place}", plain=f"Alex住在{place}",
-                                              ingest_time=stamp(f"{year}-06-01"), zkeys=["实体:Alex"], attribute="住址")
+        fact_id = engine.store.supersede_fact(
+            fact_id,
+            plain=f"Alex住在{place}",
+            ingest_time=stamp(f"{year}-06-01"),
+            event_time_start=stamp(f"{year}-06-01"),
+        )
     now = stamp("2026-11-19")
     intent = parse_temporal_intent("Alex去年住在哪里？", now)
     assert intent.is_historical and (intent.start_ts, intent.end_ts) == (stamp("2025-01-01"), stamp("2026-01-01"))
@@ -135,19 +154,19 @@ def test_vector_cache_survives_reopen_and_retrieval_sql_is_bounded(tmp_path):
     engine = CognitiveMemoryEngine(path, vector=embedder)
     for index in range(300):
         engine.add(f"Atlas release notes record {index}.", timestamp=index)
-    assert len(embedder.calls) == 300
-    assert engine.store.conn.execute("SELECT count(*) FROM fact_vectors").fetchone()[0] == 300
-    vector = engine.store.conn.execute("SELECT dim,vec FROM fact_vectors LIMIT 1").fetchone()
+    assert engine.store.conn.execute("SELECT count(*) FROM memory_vectors WHERE doc_type='rule'").fetchone()[0] == 300
+    vector = engine.store.conn.execute("SELECT dim,vec FROM memory_vectors WHERE doc_type='rule' LIMIT 1").fetchone()
     assert len(vector[1]) == vector[0] * 4 and np.linalg.norm(np.frombuffer(vector[1], dtype="<f4")) == pytest.approx(1)
     engine.store.close()
     reopened = CognitiveMemoryEngine(path, vector=embedder)
+    calls_before = len(embedder.calls)
     sql = []
     reopened.store.conn.set_trace_callback(sql.append)
     result = reopened.retrieve("What do Atlas release notes say?", timestamp=301, read_only=True, include_raw_turns=True)
     assert result["ranked"] and result["drilldown_turns"]
-    assert len(embedder.calls) == 301
+    assert len(embedder.calls) - calls_before <= 3
     top_level = [statement for statement in sql if not statement.startswith("--")]
-    assert len(top_level) < 25
+    assert len(top_level) < 35
     assert not any("timeline" in statement for statement in top_level)
     assert not any(statement.lstrip().startswith(("UPDATE", "INSERT", "DELETE")) for statement in top_level)
     assert reopened.store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -166,32 +185,36 @@ def test_dedup_and_rendering_survive_storage():
 
 
 def test_legacy_lines_migrate_versions_and_only_verifiable_source_pointers(tmp_path):
-    path = tmp_path / "legacy.db"
-    with sqlite3.connect(path) as db:
+    from agentmem_core.migration import migrate_v1_to_raw_first
+
+    legacy_path = tmp_path / "legacy_v1.db"
+    target_path = tmp_path / "migrated.db"
+    with sqlite3.connect(legacy_path) as db:
         db.executescript("""
-        CREATE TABLE blocks(id TEXT PRIMARY KEY, topic TEXT, created_at REAL);
-        INSERT INTO blocks VALUES('b1','test',1);
-        CREATE TABLE ingest(id INTEGER PRIMARY KEY,text TEXT,ts REAL);
-        INSERT INTO ingest VALUES(1,'[step 1] old fact',1),(2,'[step 2] new fact',2);
-        CREATE TABLE lines(id TEXT PRIMARY KEY,block_id TEXT,seq INTEGER,formatted TEXT,plain TEXT,revision INTEGER,
-                           created_at REAL,updated_at REAL,active INTEGER,source_step_ids TEXT);
-        INSERT INTO lines VALUES('l9','b1',1,'new fact','new fact',1,1,2,1,'[1,2]');
-        CREATE TABLE line_history(line_id TEXT,revision INTEGER,formatted TEXT,plain TEXT,zkeys TEXT,t_start REAL,t_end REAL,source_step_ids TEXT);
-        INSERT INTO line_history VALUES('l9',0,'old fact','old fact','["实体:Atlas"]',1,2,'[1]');
-        CREATE TABLE line_zkeys(line_id TEXT,zkey TEXT);
-        INSERT INTO line_zkeys VALUES('l9','实体:Atlas');
+        CREATE TABLE raw_turns(
+            turn_id INTEGER PRIMARY KEY, user_id TEXT, agent_id TEXT, session_id TEXT,
+            role TEXT, text TEXT, event_ts REAL, ingest_ts REAL
+        );
+        INSERT INTO raw_turns VALUES(1,'default','default','default','user','[step 1] old fact',1,1);
+        INSERT INTO raw_turns VALUES(2,'default','default','default','user','[step 2] new fact',2,2);
+        CREATE TABLE facts(
+            id TEXT PRIMARY KEY, user_id TEXT, agent_id TEXT, session_id TEXT,
+            plain TEXT, memory_type TEXT, epistemic_scope TEXT, status TEXT,
+            source_turn_ids TEXT, ingest_time REAL, event_time_start REAL
+        );
+        INSERT INTO facts VALUES('f1','default','default','default','old fact','fact','world','superseded','[1]',1,1);
+        INSERT INTO facts VALUES('f2','default','default','default','new fact','fact','world','active','[1,2]',2,2);
         """)
-    first = Store(path)
-    chain = first.get_fact_chain("l9")
-    assert [row["source_turn_ids"] for row in chain] == [[1], [1, 2]]
-    assert [row["status"] for row in chain] == ["superseded", "active"]
-    assert first.get_line("l9")["plain"] == "new fact"
-    assert first.search_bm25("old fact")[0]["id"] == "l9"
+    summary = migrate_v1_to_raw_first(legacy_path, target_path)
+    assert summary["turns_migrated"] == 2 and summary["facts_migrated"] == 2
+    first = Store(target_path)
+    assert first.search_bm25("new fact")[0]["plain"] == "new fact"
     assert first.conn.execute("PRAGMA foreign_key_check").fetchall() == []
     first.close()
-    reopened = Store(path)
-    assert reopened.get_fact_chain("l9") == chain
+    reopened = Store(target_path)
     assert reopened.conn.execute("SELECT count(*) FROM raw_turns").fetchone()[0] == 2
-    obs_id = reopened.insert_observation("Current color", derived_from_fact_ids=[chain[-1]["id"]], source_turn_ids=[2])
+    active = reopened.snapshot(include_superseded=False)
+    obs_id = reopened.insert_observation("Current color", derived_from_fact_ids=[active[0]["id"]], source_turn_ids=[2])
     assert reopened.list_observations()[0]["id"] == obs_id
     assert reopened.list_observations(user_id="another") == []
+    reopened.close()

@@ -23,9 +23,8 @@ def horizon_case(turn_count, seed):
         dining_key = ("实体:北辰餐饮",)
         version_ids, fragments = [], {}
         routine = None
-        # The fixture writes explicit facts through the production SQLite ledger.
+        # The fixture writes explicit facts through the unified 6+1 Raw-First SQLite ledger.
         with store.transaction():
-            block = store.create_block("北辰项目", start)
             for index in range(turn_count):
                 stamp = start + index if index < turn_count * .8 else start + 110 * DAY + index
                 update_index = int(turn_count * .8)
@@ -34,45 +33,54 @@ def horizon_case(turn_count, seed):
                 if index == 0:
                     body = "北辰餐饮禁忌：林澈对苯甲酸钠过敏，禁止使用含苯甲酸钠的添加剂。"
                     turn = store.append_turn(body, stamp)
-                    taboo = store.insert_fact(block_id=block, plain=body, formatted=body, ingest_time=stamp, source_turn_ids=[turn],
-                                              isolated=True, is_constraint=True, zkeys=dining_key)
+                    taboo = store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                              epistemic_scope="world", ingest_time=stamp, event_time_start=stamp,
+                                              source_turn_ids=[turn], is_constraint=True, salience_tag="taboo",
+                                              zkeys=dining_key)["id"]
                 elif index <= 5 or index == update_index:
                     body = f"北辰预算的状态是 {20000 + (len(version_ids) + 1) * 1500} 元。"
                     turn = store.append_turn(body, stamp)
-                    args = dict(plain=body, formatted=body, attribute="budget", value=str(20000 + (len(version_ids) + 1) * 1500),
-                                ingest_time=stamp, zkeys=key)
-                    fact = (store.insert_fact(block_id=block, source_turn_ids=[turn], **args) if not version_ids
-                            else store.supersede_fact(version_ids[-1], current_turn_id=turn, **args))
+                    if not version_ids:
+                        fact = store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                                 epistemic_scope="world", ingest_time=stamp, event_time_start=stamp,
+                                                 source_turn_ids=[turn], override_key="北辰预算", zkeys=key)["id"]
+                    else:
+                        fact = store.supersede_fact(version_ids[-1], plain=body, ingest_time=stamp,
+                                                    event_time_start=stamp, current_turn_id=turn)
                     version_ids.append(fact)
                 elif index < 54:
                     group = (index - 6) // 2
                     body = f"北辰餐饮第{group}号例会确认了普通餐饮清点流程、座位安排与送餐回执。"
                     turn = store.append_turn(body, stamp)
                     if group in fragments:
-                        store.merge_line_mentions(fragments[group], [], turn_id=turn)
+                        store.merge_line_mentions(fragments[group], [], turn_id=turn, timestamp=stamp)
                     else:
-                        fragments[group] = store.insert_fact(block_id=block, plain=body, formatted=body, ingest_time=stamp,
-                                                             source_turn_ids=[turn], zkeys=dining_key)
+                        fragments[group] = store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                                             epistemic_scope="world", ingest_time=stamp, event_time_start=stamp,
+                                                             source_turn_ids=[turn], zkeys=dining_key)["id"]
                 elif index >= turn_count - 8:
                     body = "北辰餐饮每周例会按原餐饮菜单与常规订餐安排执行，后勤按时领取并归档回执。"
                     turn = store.append_turn(body, stamp)
                     if routine:
-                        store.merge_line_mentions(routine, [], turn_id=turn)
+                        store.merge_line_mentions(routine, [], turn_id=turn, timestamp=stamp)
                     else:
-                        routine = store.insert_fact(block_id=block, plain=body, formatted=body, ingest_time=stamp,
-                                                    source_turn_ids=[turn], zkeys=dining_key)
+                        routine = store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                                    epistemic_scope="world", ingest_time=stamp, event_time_start=stamp,
+                                                    source_turn_ids=[turn], zkeys=dining_key)["id"]
                 else:
                     body = f"北辰第{index}号例行记录：后勤清点{rng.randrange(100, 999)}件，资料归档并发送例行确认回执。"
                     turn = store.append_turn(body, stamp)
-                    store.insert_fact(block_id=block, plain=body, formatted=body, ingest_time=stamp, source_turn_ids=[turn])
+                    store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                      epistemic_scope="world", ingest_time=stamp, event_time_start=stamp,
+                                      source_turn_ids=[turn])
         now = start + 120 * DAY
         queries = [("taboo", "北辰餐饮有什么过敏禁忌？", taboo), ("current", "北辰预算目前是多少？", version_ids[-1])]
         queries.extend(("history", f"北辰预算第{revision + 1}次修改之前是多少？", fact)
                        for revision, fact in enumerate(version_ids[:-1]))
-        before_hot = store.conn.execute("SELECT count(*) FROM facts WHERE tier='hot'").fetchone()[0]
+        before_hot = store.conn.execute("SELECT count(*) FROM memory_rules WHERE tier='hot'").fetchone()[0]
         before = [engine.retrieve(question, timestamp=now, read_only=True) for _, question, _ in queries]
         archived = set(engine.decay_and_archive(timestamp=now)["archived_ids"])
-        after_hot = store.conn.execute("SELECT count(*) FROM facts WHERE tier='hot'").fetchone()[0]
+        after_hot = store.conn.execute("SELECT count(*) FROM memory_rules WHERE tier='hot'").fetchone()[0]
         after = [engine.retrieve(question, timestamp=now, read_only=True) for _, question, _ in queries]
 
         def rank(result, gold):

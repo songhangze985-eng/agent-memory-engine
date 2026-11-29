@@ -22,9 +22,8 @@ from agentmem_core.lifecycle import (
     is_taboo,
 )
 from agentmem_core.linguistics import entity_name
-from agentmem_core.storage.chronicle import version_key
 from agentmem_core.textutil import normalize_entity, strip_step_tags
-from agentmem_core.versioning import extract_versions
+from agentmem_core.versioning import extract_versions, version_key
 from agentmem_core.vfs.models import (
     enforce_rule_state_machine,
     evaluate_salience_gate,

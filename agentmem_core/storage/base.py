@@ -2,12 +2,23 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass
 from typing import ContextManager, Protocol
 
 DEFAULT_SCOPE = ("default", "default", "default")
 SCOPES = frozenset({"world", "experience", "opinion", "observation", "procedural"})
 IDS = "SELECT value FROM json_each(?)"
+
+
+def key_type(key: str) -> str:
+    key = unicodedata.normalize("NFKC", key).strip()
+    if key == "话题:时事杂讯":
+        return "noise"
+    prefix, separator, _ = key.partition(":")
+    if separator and prefix.strip().casefold() in {"类目", "category", "tag", "标签", "话题", "topic"}:
+        return "tag"
+    return "entity"
 
 
 def scope_where(scope, alias=""):

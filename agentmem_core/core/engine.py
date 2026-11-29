@@ -1,6 +1,7 @@
 """UnifiedMemoryEngine: universal single core driven by declarative MemoryProfile & ScopeChain."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -807,26 +808,29 @@ class UnifiedMemoryEngine:
             project_id=project_id,
         )
         read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
-        return unified_recall(
-            self._engine,
-            self.episodes,
-            self.ledger,
-            query,
-            supersede=self.supersede,
-            user_id=user_id,
-            agent_id=read_agents,
-            session_id=session_id,
-            scope_chain=eff_chain,
-            reference_time=reference_time,
-            mode=mode,
-            token_budget=token_budget,
-            top_k=top_k,
-            packing_mode=packing_mode,
-            include_cold=include_cold,
-            filters=filters,
-            config=cfg,
-            _trace=_trace,
-        )
+        embedder = getattr(self.store, "embedder", None)
+        cache_ctx = embedder.cache_query_encodings() if hasattr(embedder, "cache_query_encodings") else nullcontext()
+        with cache_ctx:
+            return unified_recall(
+                self._engine,
+                self.episodes,
+                self.ledger,
+                query,
+                supersede=self.supersede,
+                user_id=user_id,
+                agent_id=read_agents,
+                session_id=session_id,
+                scope_chain=eff_chain,
+                reference_time=reference_time,
+                mode=mode,
+                token_budget=token_budget,
+                top_k=top_k,
+                packing_mode=packing_mode,
+                include_cold=include_cold,
+                filters=filters,
+                config=cfg,
+                _trace=_trace,
+            )
 
     def build_context(
         self,

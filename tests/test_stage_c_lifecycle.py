@@ -165,15 +165,33 @@ def test_remember_requires_registered_provenance_and_forget_is_scoped():
 
 
 def test_legacy_core_and_observations_migrate_idempotently(tmp_path):
-    path = tmp_path / "old.db"
-    store = Store(path)
-    with store.transaction():
-        store.set_meta('core_snapshot:["default", "default"]', json.dumps({"core_profile": "Legacy profile", "procedural_rules": ["Keep rule"]}))
-        store.conn.execute("INSERT INTO observations VALUES('o23','default','default','Legacy note',.85,'[]','[]','active',1,1)")
-        store.conn.execute("DELETE FROM meta WHERE key='lifecycle_sources_migrated'")
-    store.close()
+    import sqlite3
+    from agentmem_core.migration import migrate_v1_to_raw_first
+
+    legacy_path = tmp_path / "legacy_v1.db"
+    target_path = tmp_path / "migrated_v2.db"
+    conn = sqlite3.connect(legacy_path)
+    conn.executescript(
+        """
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE observations(
+            id TEXT PRIMARY KEY, user_id TEXT, agent_id TEXT, content TEXT,
+            confidence REAL, derived_from_fact_ids TEXT, source_turn_ids TEXT,
+            status TEXT, created_at REAL, updated_at REAL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO meta VALUES(?, ?)",
+        ('core_snapshot:["default", "default"]', json.dumps({"core_profile": "Legacy profile", "procedural_rules": ["Keep rule"]})),
+    )
+    conn.execute("INSERT INTO observations VALUES('o23','default','default','Legacy note',.85,'[]','[]','active',1,1)")
+    conn.commit()
+    conn.close()
+
     for _ in range(2):
-        store = Store(path)
+        migrate_v1_to_raw_first(legacy_path, target_path)
+        store = Store(target_path)
         assert store.get_core_snapshot()["core_profile"] == "Legacy profile"
         assert [fact["id"] for fact in store.list_observations()] == ["o23"]
         store.close()

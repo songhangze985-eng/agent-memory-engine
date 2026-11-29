@@ -125,3 +125,8 @@ def score_version_match(query_ver, mem_ver):
     if len(b) < len(a) and a[:len(b)] == b and not m.prerelease:
         return MATCHES["UNDERSPECIFIED"]
     return MATCHES["CONFLICT"]
+
+
+def version_key(digits) -> str:
+    """Canonical version-prefix entity key used by exact version indexing and lookup."""
+    return "version-prefix:" + ".".join(map(str, digits))

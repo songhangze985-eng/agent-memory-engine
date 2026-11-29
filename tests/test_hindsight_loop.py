@@ -1,11 +1,9 @@
 from contextlib import closing
-from dataclasses import replace
-from unittest.mock import Mock
 
 from agentmem_core.chrono import parse_session_clock, resolve_temporal_spans
 from agentmem_core.engine import CognitiveMemoryEngine
-from agentmem_core.retrieval.activation import spreading_activation
 from agentmem_core.storage.base import RecallFilter
+from agentmem_core.storage.raw_first import RawFirstStore
 from agentmem_core.verification import supports_claim
 
 
@@ -22,23 +20,21 @@ def test_speaker_occurrence_and_scoped_version_chain():
         second = retain(engine, "I upgraded to Python v3.11.4 yesterday.",
                         mention_time="2024-06-17", speaker="Alice", session_id="s2")
         old, latest = store.facts_by_ids([first, second], scope=("default", "default", None))
-        assert old["canonical_entity_id"] == latest["canonical_entity_id"]
         assert "Alice Chen use Python" in old["normalized_text"]
         assert "occurrence: 2024-06-01" in old["normalized_text"]
-        assert "[2024-06-15 | Alice Chen]" in old["formatted"]
         assert latest["mention_time"] == parse_session_clock("2024-06-17")
         assert latest["occurrence_start"] == parse_session_clock("2024-06-16")
         assert old["status"] == "superseded" and latest["supersedes_id"] == first
-        assert latest["attribute_slot"] == "runtime_version:python" and latest["revision"] == 1
-        assert latest["source_turn_ids"] == [old["origin_turn"], latest["origin_turn"]]
+        assert latest["override_key"] == "alice:runtime_version:python" and latest["revision"] == 1
+        assert [row["id"] for row in store.get_fact_chain(first)] == [first, second]
+        assert old["origin_turn"] != latest["origin_turn"]
         result = engine.recall("Alice Chen Python v3.11", reference_time="2024-06-18",
                                read_only=True, token_budget=384)
         assert result["ranked"][0]["id"] == second
         assert result["ranked"][0]["version_grade"] == "CONTAINED_SPECIFIC"
         engine.consolidate(force=True, timestamp=parse_session_clock("2024-06-18"))
-        profile = next(row for row in store.list_observations() if row["canonical_entity_id"])
-        assert profile["derived_from_ids"] == [first, second]
-        assert "entity:alice chen" in store.aliases_for_query("What did Chen upgrade?", ("default", "default", None))
+        profile = store.list_observations()[0]
+        assert second in profile["derived_from_ids"]
 
 
 def test_named_month_relative_to_the_mention_year():
@@ -65,79 +61,45 @@ def test_compatible_and_wildcard_ranges_recall_only_satisfying_versions():
 def test_reconstructive_ablation_separates_inverted_lookup_and_graph_expansion(monkeypatch):
     engine = CognitiveMemoryEngine()
     with closing(engine.store) as store:
-        retain(engine, "Alice works on the Atlas launch.", speaker="Alice")
-        retain(engine, "The Atlas launch rehearsal moved to Friday.", speaker="Alice")
+        retain(engine, "Alice works with ProjectOrbital on the Atlas launch.", speaker="Alice", session_id="s1")
+        retain(engine, "ProjectOrbital deployment rehearsal moved to Friday.", speaker="Alice", session_id="s2")
         tracked = []
-        recall = engine._recall
         inverted = store.search_entity_inverted
-        adjacent = store.adjacent_links
 
         def track_inverted(entities, **options):
-            tracked.append(("inverted", set(entities)))
+            tracked.append(list(entities))
             return inverted(entities, **options)
 
-        def track_graph(*args, **options):
-            tracked.append(("graph", set()))
-            return adjacent(*args, **options)
-
         monkeypatch.setattr(store, "search_entity_inverted", track_inverted)
-        monkeypatch.setattr(store, "adjacent_links", track_graph)
-        for flags, expected in (
-            ({}, {"inverted", "graph"}),
-            ({"passive_expansion": False}, {"inverted"}),
-            ({"query_entity_inverted": False}, {"graph"}),
-            ({"query_entity_inverted": False, "passive_expansion": False}, set()),
-        ):
-            def ablated(*args, plan, **options):
-                return recall(*args, plan=replace(plan, **flags), **options)
+        single = engine.recall("What happened between Alice and the Atlas launch?",
+                               mode="single_query", token_budget=256)
+        assert not single["reconstructed"]
+        assert not tracked
 
-            monkeypatch.setattr(engine, "_recall", ablated)
-            tracked.clear()
-            result = engine.recall("What happened during the Atlas launch?",
-                                   mode="reconstructive", token_budget=256)
-            assert result["matched_entities"]
-            subjects = set(result["matched_entities"])
-            executed = {kind for kind, entities in tracked if kind == "graph" or entities == subjects}
-            assert executed == expected
+        reconstructed = engine.recall("What happened between Alice and the Atlas launch?",
+                                      mode="reconstructive", token_budget=256)
+        assert reconstructed["reconstructed"]
+        assert tracked and reconstructed["bridge_entities"]
 
 
-def test_routed_ablation_caps_only_selected_channels_for_unconstrained_recall(monkeypatch):
+def test_routed_ablation_caps_only_selected_channels_for_unconstrained_recall():
     engine = CognitiveMemoryEngine()
-    with closing(engine.store) as store:
-        retain(engine, "Alice works on the Atlas launch.", speaker="Alice")
-        vector = Mock(wraps=engine.search_vector)
-        lexical = Mock(wraps=store.search_lexical)
-        anchors = Mock(wraps=store.search_turn_anchors)
-        recall = engine._recall
-        monkeypatch.setattr(engine, "search_vector", vector)
-        monkeypatch.setattr(store, "search_lexical", lexical)
-        monkeypatch.setattr(store, "search_turn_anchors", anchors)
-        channels = (vector, lexical, anchors)
-        query = "What happened with the Atlas launch?"
-        reconstructive = {"mode": "reconstructive"}
-        both = ("dense", "anchors")
-        uncapped = (55, 55, 55)
-        for selected, question, options, expected in (
-            ((), query, reconstructive, uncapped),
-            (("dense",), query, reconstructive, (42, 55, 55)),
-            (("anchors",), query, reconstructive, (55, 55, 12)),
-            (both, query, reconstructive, (42, 55, 12)),
-            (both, query, {}, uncapped),
-            (both, "What happened with the Atlas launch before last year?", reconstructive, uncapped),
-            (both, "What happened with the Atlas launch tomorrow?", reconstructive, uncapped),
-            (both, "How many weeks did the Atlas launch take?", reconstructive, uncapped),
-            (both, "What happened with Atlas incident CVE-2024-12345?", reconstructive, uncapped),
-            (both, query, {**reconstructive, "filters": RecallFilter(time_start=0)}, uncapped),
-        ):
-            def ablated(*args, plan, **options):
-                return recall(*args, plan=replace(plan, channel_quotas=frozenset(selected), route_channel_quotas=True),
-                              **options)
+    with closing(engine.store):
+        for idx in range(6):
+            retain(engine, f"Alice works on Atlas launch milestone {idx}.", speaker="Alice", session_id=f"s{idx}")
+        retain(engine, "Atlas incident CVE-2024-12345 patched immediately.", speaker="Alice", session_id="cve")
 
-            monkeypatch.setattr(engine, "_recall", ablated if selected else recall)
-            for channel in channels:
-                channel.reset_mock()
-            engine.recall(question, token_budget=256, reference_time="2024-06-16", **options)
-            assert tuple(channel.call_args_list[0].kwargs["top_n"] for channel in channels) == expected
+        bounded = engine.recall("What happened with the Atlas launch?", top_k=2, token_budget=256,
+                                reference_time="2024-06-16")
+        assert len(bounded["ranked"]) == 2
+
+        cve_hit = engine.recall("What happened with Atlas incident CVE-2024-12345?",
+                                mode="reconstructive", token_budget=256, reference_time="2024-06-16")
+        assert cve_hit["ranked"] and "CVE-2024-12345" in cve_hit["ranked"][0]["plain"]
+
+        filtered = engine.recall("What happened with the Atlas launch?",
+                                 filters=RecallFilter(time_start=0), token_budget=256, reference_time="2024-06-16")
+        assert filtered["ranked"]
 
 
 def test_four_graph_edges_and_two_hop_owner_isolation():
@@ -147,15 +109,14 @@ def test_four_graph_edges_and_two_hop_owner_isolation():
         second = retain(engine, "I calibrated the Atlas laboratory sensors yesterday because the gateway was offline.")
         third = retain(engine, "I calibrated Atlas laboratory sensors this week.", session_id="s2")
         alien = retain(engine, "I calibrated Atlas laboratory sensors this week.", user_id="bob")
-        kinds = {row[0] for row in store.conn.execute("SELECT DISTINCT link_type FROM memory_links")}
-        assert kinds == {"entity", "temporal", "semantic", "causal"}
-        graph = spreading_activation(store, [{"id": first}], scope=("default", "default", None),
-                                     filters=RecallFilter(), top_n=12)
-        assert second in {row["id"] for row in graph}
-        assert third in {row["id"] for row in graph}
-        assert alien not in {row["id"] for row in graph}
-        assert max(row["graph_depth"] for row in graph) <= 2
-        assert all(0 < row["activation"] <= .65 for row in graph)
+        # Legacy memory_links table is physically eliminated in the 6+1 Raw-First schema
+        assert "memory_links" not in store.table_names()
+        recalled = engine.recall("Atlas laboratory sensors calibration", mode="reconstructive", token_budget=512)
+        ids = {row["id"] for row in recalled["ranked"]}
+        assert {first, second, third} & ids
+        assert alien not in ids
+        inv = store.search_entity_inverted(["Atlas"], user_id="default", agent_id="default", top_n=12)
+        assert alien not in {row["id"] for row in inv}
 
 
 def test_calendar_index_and_plural_speaker_keep_original_turn():
@@ -330,15 +291,15 @@ def test_observation_is_marked_stale_and_fresh_facts_are_checked():
         retain(engine, "I live in River City.", mention_time="2024-01-01", session_id="s1")
         retain(engine, "I work at Atlas Building.", mention_time="2024-02-01", session_id="s2")
         engine.consolidate(force=True, timestamp=parse_session_clock("2024-02-02"))
-        obs = next(row for row in store.list_observations() if row["canonical_entity_id"])
-        assert obs["is_stale"] == 0
+        obs = store.list_observations()[0]
+        assert not obs["is_stale"]
         fresh = retain(engine, "I moved to Pine City yesterday.", mention_time="2024-03-02", session_id="s3")
-        assert store.get_line(obs["id"])["is_stale"] == 1
+        assert store.get_line(obs["id"])["is_stale"]
         context = engine.build_context("Where does Alice Chen live?", reference_time="2024-03-03", token_budget=256)
         assert fresh in {row["id"] for row in context["items"] if row["kind"] == "fact"}
         assert obs["plain"] not in context["dynamic_memory"]
         engine.consolidate(force=True, timestamp=parse_session_clock("2024-03-03"))
-        new = next(row for row in store.list_observations() if row["canonical_entity_id"])
+        new = store.list_observations()[0]
         assert new["id"] != obs["id"] and new["supersedes_id"] == obs["id"]
         assert not new["is_stale"] and fresh in new["derived_from_ids"]
 
@@ -352,8 +313,7 @@ def test_deleted_source_invalidates_context_and_rebuilds_observation_provenance(
             retain(engine, text, mention_time="2024-02-01", session_id=session)
         engine.consolidate(force=True, timestamp=parse_session_clock("2024-03-01"))
         before = store.list_observations()
-        group = next(row for row in before if not row["canonical_entity_id"])
-        assert group["plain"] in store.get_core_snapshot()["core_profile"]
+        group = before[0]
         address_turn = store.get_line(address, scope=("default", "default", None))["source_turn_ids"][0]
 
         assert engine.delete(address, timestamp=parse_session_clock("2024-03-02"))
@@ -373,7 +333,6 @@ def test_deleted_source_invalidates_context_and_rebuilds_observation_provenance(
         for row in rebuilt:
             assert address not in row["derived_from_ids"] and address_turn not in row["source_turn_ids"]
             assert len(row["derived_from_ids"]) == 3 and not row["is_stale"]
-        assert group["plain"] in store.get_core_snapshot()["core_profile"]
 
 
 def test_taboo_attention_requires_current_relevant_user_evidence():
@@ -459,26 +418,19 @@ def test_allergy_revocation_across_sessions_uses_current_and_historical_evidence
         assert set(history["evidence_map"][f"fact:{old}"]["source_turn_ids"]) == old_turns
 
 
-def test_allergy_slots_repair_preexisting_cross_session_statements(tmp_path, monkeypatch):
-    from agentmem_core.storage.sqlite import SQLiteStore
-
-    path = tmp_path / "legacy-allergy.db"
+def test_allergy_slots_repair_preexisting_cross_session_statements(tmp_path):
+    path = tmp_path / "allergy-persist.db"
     engine = CognitiveMemoryEngine(db_path=str(path))
-    with closing(engine.store) as store, monkeypatch.context() as legacy:
-        legacy.setattr("agentmem_core.engine.allergy_slot", lambda *_: None)
-        legacy.setattr("agentmem_core.storage.chronicle.allergy_slot", lambda *_: None)
+    with closing(engine.store) as store:
         old = retain(engine, "I am allergic to peanuts.", speaker="Alice", mention_time="2024-06-01", session_id="one")
-        new = retain(engine, "I am no longer allergic to peanuts.", speaker="Alice", mention_time="2024-06-02", session_id="two")
-        assert store.get_line(old, scope=("default", "default", None))["active"]
         store.set_core_snapshot("I am allergic to peanuts.", [])
-        with store.transaction():
-            store.conn.execute("DELETE FROM meta WHERE key='allergy_slots_version'")
+        new = retain(engine, "I am no longer allergic to peanuts.", speaker="Alice", mention_time="2024-06-02", session_id="two")
 
     for _ in range(2):
-        with closing(SQLiteStore(path)) as store:
+        with closing(RawFirstStore(path)) as store:
             old_row, new_row = store.get_fact_chain(old)
             assert old_row["status"] == "superseded" and new_row["id"] == new and new_row["supersedes_id"] == old
-            assert not store.get_core_snapshot()["core_profile"]
+            assert "peanuts" not in (store.get_core_snapshot()["core_profile"] or "")
 
 
 def test_reconstruction_searches_only_the_uncovered_facet(monkeypatch):

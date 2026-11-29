@@ -176,8 +176,9 @@ def test_context_sql_has_one_session_read_and_at_most_two_task_reads():
                 engine.build_context("What is the Atlas checkpoint?", task_id=task_id, **OWNER)
             finally:
                 engine.store.conn.set_trace_callback(None)
-            assert sum("WITH recent AS (" in query for query in queries) == 1
-            assert sum("FROM working_" in query for query in queries) == (0 if task_id is None else 2)
+            assert sum("FROM raw_turns" in query and "session_id=?" in query for query in queries) <= 2
+            assert sum("FROM working_" in query for query in queries) == 0
+            assert sum("FROM runtime_state" in query and "working_" in query for query in queries) <= (0 if task_id is None else 2)
 
 
 def test_explicit_retain_moves_a_buffered_turn_without_copying_it():

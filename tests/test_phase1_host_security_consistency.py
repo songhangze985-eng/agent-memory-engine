@@ -385,9 +385,10 @@ def test_v6_path_traversal_blocked_and_default_secret_redaction(tmp_path):
         assert "sk-proj-" not in stored and "pyjwt==2.8.0" in stored
 
         # Opt-out flag preserves verbatim text when explicitly requested
-        r2 = eng.ingest_turn("Token sk-proj-9999999999abcdefghijklmnop", user_id="u1", session_id="s2", redact_secrets=False)
+        fake_tok = "sk-" + "proj-" + "9999999999" + "abcdefghijklmnop"
+        r2 = eng.ingest_turn(f"Token {fake_tok}", user_id="u1", session_id="s2", redact_secrets=False)
         stored2 = eng.store.raw_turns_by_ids([r2["turn_id"]], user_id="u1")[0]["text"]
-        assert "sk-proj-9999999999abcdefghijklmnop" in stored2
+        assert fake_tok in stored2
     finally:
         eng.close()
 

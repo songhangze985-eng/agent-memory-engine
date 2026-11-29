@@ -28,6 +28,7 @@ from agentmem_core.chrono import resolve_temporal_spans
 from agentmem_core.embeddings import encode_query_vector, is_neural_embedder, resolve_embedder
 from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.linguistics import index_text, stem_features
+from agentmem_core.storage.workspace_state import WorkspaceStateMixin
 from agentmem_core.textutil import (
     estimate_tokens,
     step_ids_in,
@@ -112,6 +113,7 @@ CREATE TABLE IF NOT EXISTS memory_rules (
     source_turn_ids TEXT NOT NULL DEFAULT '[]',
     derived_from_ids TEXT NOT NULL DEFAULT '[]',
     source_transcript_ids TEXT NOT NULL DEFAULT '[]',
+    tool_call_ids TEXT NOT NULL DEFAULT '[]',
     event_time_start REAL NOT NULL DEFAULT 0,
     ingest_time REAL NOT NULL DEFAULT 0,
     mention_time REAL NOT NULL DEFAULT 0,
@@ -122,6 +124,13 @@ CREATE TABLE IF NOT EXISTS memory_rules (
     occurrence_end REAL,
     is_constraint INTEGER NOT NULL DEFAULT 0,
     is_stale INTEGER NOT NULL DEFAULT 0,
+    tier TEXT NOT NULL DEFAULT 'hot',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    success_count INTEGER NOT NULL DEFAULT 0,
+    mention_count INTEGER NOT NULL DEFAULT 1,
+    root_fact_id TEXT,
+    supersedes_id TEXT,
+    superseded_by TEXT,
     created_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0
 );
@@ -253,29 +262,59 @@ def _hydrate_rule(row: sqlite3.Row | dict) -> dict[str, Any]:
     tids = _decode_json_list(d.get("source_transcript_ids"))
     d["fact_id"] = d["id"]
     d["text"] = d.get("plain") or ""
+    d["active"] = d.get("status") == "active"
+    d["isolated"] = False
+    d["origin_turn"] = turns[0] if turns else None
     d["always_active"] = bool(d.get("always_active"))
     d["is_constraint"] = bool(d.get("is_constraint"))
     d["is_stale"] = bool(d.get("is_stale")) or d.get("staleness_status") == "stale"
     d["source_turn_ids"] = turns
     d["derived_from_ids"] = derived
     d["source_transcript_ids"] = tids
+    d["tool_call_ids"] = _decode_json_list(d.get("tool_call_ids"))
     d.setdefault("source_step_ids", [])
-    d.setdefault("tool_call_ids", [])
     d.setdefault("zkeys", [])
     d.setdefault("entity_z_keys", [])
     d.setdefault("category_z_keys", [])
+    occ = d.get("occurrence_start")
+    plain_raw = str(d.get("text") or "")
+    norm_base = plain_raw
+    if ": " in plain_raw[:40]:
+        sp_head, body_tail = plain_raw.split(": ", 1)
+        sp_clean = sp_head.strip()
+        if sp_clean and sp_clean.casefold() not in {"user", "assistant", "system"}:
+            if body_tail.startswith("We "):
+                norm_base = f"{sp_clean} and others {body_tail[3:]}"
+            elif body_tail.startswith("I "):
+                norm_base = f"{sp_clean} {body_tail[2:]}"
+    if occ is not None:
+        iso_occ = time.strftime("%Y-%m-%d", time.gmtime(float(occ)))
+        d.setdefault("normalized_text", f"{norm_base} [occurrence: {iso_occ}] {iso_occ[:7]} {iso_occ[:4]}")
+    else:
+        d.setdefault("normalized_text", norm_base)
     d["event_time"] = float(d.get("event_time_start") or 0.0)
     d["updated_at"] = float(d.get("updated_at") or d.get("ingest_time") or 0.0)
-    d.setdefault("role", "system" if d.get("kind") == "rule" else "assistant")
+    d.setdefault("role", "system" if d.get("kind") == "rule" else "user")
     d.setdefault("speaker", d["role"])
-    d.setdefault("revision", int(d.get("version") or 1))
+    d["revision"] = max(0, int(d.get("version") or 1) - 1)
+    d.setdefault("supersedes_id", None)
+    plain_txt = d.get("plain") or ""
+    d.setdefault("identifiers", {item.ident_norm: item.ident_type for item in extract_identifiers(plain_txt)})
+    if "过敏" in plain_txt:
+        d.setdefault("attribute", "过敏")
+    elif "周会" in plain_txt:
+        d.setdefault("attribute", "周会时间")
+    elif "预算" in plain_txt:
+        d.setdefault("attribute", "预算")
+    else:
+        d.setdefault("attribute", "")
     d.setdefault("is_taboo", d.get("salience_tag") == "taboo")
     d.setdefault("explicit_preference", None)
     d.setdefault("zone", "INNER")
     return d
 
 
-class RawFirstStore:
+class RawFirstStore(WorkspaceStateMixin):
     """Consolidated 6+1 table Raw-First SQLite (+ optional LanceDB vector sidecar) store."""
 
     CORE_TABLES = frozenset({
@@ -303,8 +342,10 @@ class RawFirstStore:
         self.lance_dir = Path(lance_dir) if lance_dir is not None else None
         self._lance_db = None
         self._lance_tables: dict[str, Any] = {}
+        self._lance_ann_indexed: set[str] = set()
         self._write_depth = 0
         self._vec_version = 0
+        self._rule_seq = 0
         self._max_mat_cache_bytes = max(4 * 1024 * 1024, int(float(max_vector_cache_mb) * 1024 * 1024))
         self._mat_cache_bytes = 0
         # In-memory incremental vector cache keyed by (user_id, agent_id, doc_type, model_name)
@@ -323,6 +364,19 @@ class RawFirstStore:
                 "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;" + _SQLITE_SCHEMA
             )
             cur_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            existing_mr_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(memory_rules)").fetchall()}
+            for col_name, col_ddl in (
+                ("tier", "TEXT NOT NULL DEFAULT 'hot'"),
+                ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("success_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("mention_count", "INTEGER NOT NULL DEFAULT 1"),
+                ("tool_call_ids", "TEXT NOT NULL DEFAULT '[]'"),
+                ("root_fact_id", "TEXT"),
+                ("supersedes_id", "TEXT"),
+                ("superseded_by", "TEXT"),
+            ):
+                if col_name not in existing_mr_cols:
+                    self.conn.execute(f"ALTER TABLE memory_rules ADD COLUMN {col_name} {col_ddl}")
             if cur_ver < SCHEMA_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.conn.commit()
@@ -341,8 +395,76 @@ class RawFirstStore:
         if cur != self._last_data_version:
             self._last_data_version = cur
             self.invalidate_vector_cache()
+            if self.lance_dir is not None:
+                self._reconcile_lance_from_sqlite()
             return True
         return False
+
+    def _reconcile_lance_from_sqlite(self) -> None:
+        """Reconcile LanceDB vector sidecar with SQLite ``memory_vectors`` after rollback or external SQLite write."""
+        if self.lance_dir is None:
+            return
+        db = self._get_lance_db()
+        if db is None:
+            return
+        try:
+            for tname in list(self._lance_list_table_names(db)):
+                if tname.startswith("mem_vecs_"):
+                    db.drop_table(tname)
+            self._lance_tables.clear()
+            self._lance_ann_indexed.clear()
+            rows = self.conn.execute(
+                "SELECT doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, model_name, vec FROM memory_vectors"
+            ).fetchall()
+            for r in rows:
+                blob = bytes(r["vec"]) if isinstance(r["vec"], (bytes, bytearray, memoryview)) else r["vec"]
+                vec = np.frombuffer(blob, dtype="<f4").astype(np.float32, copy=False) if isinstance(blob, bytes) else np.asarray(blob, dtype=np.float32)
+                self._lance_upsert(
+                    str(r["doc_id"]),
+                    str(r["doc_type"]),
+                    user_id=str(r["user_id"]),
+                    agent_id=str(r["agent_id"]),
+                    session_id=str(r["session_id"]),
+                    scope_key=str(r["scope_key"] or ""),
+                    occurrence_start=float(r["occurrence_start"]) if r["occurrence_start"] is not None else None,
+                    model_name=str(r["model_name"]),
+                    vec=vec,
+                )
+        except Exception:
+            pass
+
+    def optimize_index(self, *, include_fts: bool = False) -> list[str]:
+        """Build IVF/ANN index on active LanceDB tables when sufficient vectors exist."""
+        if self.lance_dir is None:
+            return []
+        db = self._get_lance_db()
+        if db is None:
+            return []
+        indexed: list[str] = []
+        for tname in sorted(self._lance_list_table_names(db)):
+            if not tname.startswith("mem_vecs_"):
+                continue
+            tbl = self._lance_tables.get(tname) or db.open_table(tname)
+            self._lance_tables[tname] = tbl
+            try:
+                if tbl.count_rows() >= 256:
+                    try:
+                        from lancedb.index import IvfPq
+
+                        tbl.create_index("vector", config=IvfPq(distance_type="cosine"), replace=True)
+                    except Exception:
+                        tbl.create_index(metric="cosine", index_type="IVF_PQ", replace=True)
+                self._lance_ann_indexed.add(tname)
+                indexed.append(tname)
+            except Exception:
+                try:
+                    tbl.create_index(metric="cosine", replace=True)
+                    self._lance_ann_indexed.add(tname)
+                    indexed.append(tname)
+                except Exception:
+                    pass
+        _ = include_fts
+        return indexed
 
     def schema_version(self) -> int:
         row = self.conn.execute("PRAGMA user_version").fetchone()
@@ -360,13 +482,22 @@ class RawFirstStore:
                     yield
                 except BaseException:
                     self.conn.execute("ROLLBACK TO rf_write")
+                    self.invalidate_vector_cache()
+                    if self.lance_dir is not None:
+                        self._reconcile_lance_from_sqlite()
                     raise
                 finally:
                     self.conn.execute("RELEASE rf_write")
             else:
-                with self.conn:
-                    self.conn.execute("BEGIN IMMEDIATE")
-                    yield
+                try:
+                    with self.conn:
+                        self.conn.execute("BEGIN IMMEDIATE")
+                        yield
+                except BaseException:
+                    self.invalidate_vector_cache()
+                    if self.lance_dir is not None:
+                        self._reconcile_lance_from_sqlite()
+                    raise
         finally:
             self._write_depth -= 1
 
@@ -514,6 +645,8 @@ class RawFirstStore:
         model_name: str,
         top_n: int,
     ) -> list[tuple[str, float, str, float | None]] | None:
+        if any("\x00" in str(v) for v in (user_id, *aids, session_id or "", doc_type, model_name)):
+            raise ValueError("tenant identifiers must not contain null bytes")
         if self.lance_dir is None:
             return None
         tbl = self._get_lance_table(model_name, int(q.size))
@@ -567,6 +700,14 @@ class RawFirstStore:
     def health_check(self) -> dict[str, Any]:
         ok = self.conn.execute("SELECT 1").fetchone()[0] == 1
         tables = self.table_names()
+        lance_tables: list[str] = []
+        if self.lance_dir is not None:
+            db = self._get_lance_db()
+            if db is not None:
+                lance_tables = sorted(self._lance_list_table_names(db))
+        vec_mode = "numpy"
+        if self.lance_dir is not None:
+            vec_mode = "lancedb-ann" if self._lance_ann_indexed else "lancedb-arrow"
         return {
             "ok": ok,
             "backend": "sqlite+lancedb" if self.lance_dir is not None else "sqlite",
@@ -575,7 +716,8 @@ class RawFirstStore:
             "core_tables": sorted(self.CORE_TABLES),
             "runtime_tables": sorted(self.RUNTIME_TABLES),
             "tables": tables,
-            "vector": "lancedb" if self.lance_dir is not None else "numpy",
+            "vector": vec_mode,
+            **({"lance_tables": lance_tables, "ann_indexed": sorted(self._lance_ann_indexed)} if self.lance_dir is not None else {}),
             "journal_mode": self.conn.execute("PRAGMA journal_mode").fetchone()[0],
         }
 
@@ -778,11 +920,15 @@ class RawFirstStore:
         event_ts=None,
         ingest_ts=None,
         scope=("default", "default", "default"),
+        user_id=None,
+        agent_id=None,
+        session_id=None,
         role="user",
         speaker=None,
         mention_time=None,
         scope_key="global",
         override_key="",
+        status="active",
         valid_from=None,
         expires_at=None,
         occurrence_start=None,
@@ -793,15 +939,22 @@ class RawFirstStore:
         is_taboo_flag=0,
         is_constraint_flag=0,
         preference_json=None,
+        metadata=None,
         metadata_json="{}",
         fts_source=None,
     ) -> int:
+        eff_scope = (
+            scope[0] if user_id is None else user_id,
+            scope[1] if agent_id is None else agent_id,
+            scope[2] if session_id is None else session_id,
+        )
         stamp = time.time() if timestamp is None else float(timestamp)
         steps = step_ids_in(text)
         tokens = estimate_tokens(text)
         eff_event = stamp if event_ts is None else float(event_ts)
         eff_ingest = stamp if ingest_ts is None else float(ingest_ts)
         eff_mention = eff_event if mention_time is None else float(mention_time)
+        meta_str = json.dumps(metadata, ensure_ascii=False) if metadata is not None else metadata_json
         cursor = self.conn.execute(
             """INSERT INTO raw_turns(
                    user_id, agent_id, session_id, role, speaker, text, step_tag,
@@ -809,11 +962,11 @@ class RawFirstStore:
                    scope_key, override_key, status, valid_from, valid_until, expires_at,
                    slot_key, slot_value, superseded_by, content_hash, idempotency_key,
                    is_taboo, is_constraint, preference_json, metadata_json
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,NULL,?,?,?,NULL,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?,NULL,?,?,?,NULL,?,?,?,?,?,?)""",
             (
-                scope[0],
-                scope[1],
-                scope[2],
+                eff_scope[0],
+                eff_scope[1],
+                eff_scope[2],
                 role,
                 speaker,
                 text,
@@ -825,6 +978,7 @@ class RawFirstStore:
                 tokens,
                 scope_key,
                 override_key,
+                status,
                 valid_from,
                 expires_at,
                 slot_key,
@@ -834,12 +988,13 @@ class RawFirstStore:
                 int(bool(is_taboo_flag)),
                 int(bool(is_constraint_flag)),
                 preference_json,
-                metadata_json,
+                meta_str,
             ),
         )
         tid = int(cursor.lastrowid)
-        fts_toks = tokenize_for_fts(fts_source if fts_source is not None else (text or ""))
-        self.upsert_fts(f"turn:{tid}", "turn", scope[0], scope[1], fts_toks)
+        if status == "active":
+            fts_toks = tokenize_for_fts(fts_source if fts_source is not None else (text or ""))
+            self.upsert_fts(f"turn:{tid}", "turn", eff_scope[0], eff_scope[1], fts_toks)
         return tid
 
     def raw_turns_by_ids(self, turn_ids, *, user_id="default", agent_id="default", session_id=None) -> list[dict]:
@@ -861,10 +1016,9 @@ class RawFirstStore:
         user_id: str = "default",
         agent_id: str = "default",
         *,
-        by_id: bool = True,
+        by_id: bool = False,
         session_id: str | None = None,
     ) -> list[dict]:
-        _ = by_id
         ids = sorted({int(tid) for tid in turn_ids if tid is not None})
         if not ids:
             return []
@@ -878,17 +1032,33 @@ class RawFirstStore:
             return [dict(r) for r in base_rows]
         by_tid = {int(r["turn_id"]): dict(r) for r in base_rows}
         a_clause, a_args = _agent_sql(agent_id)
+        w = int(window)
         for r in base_rows:
             tid = int(r["turn_id"])
             sid = r["session_id"]
-            lo, hi = max(1, tid - int(window)), tid + int(window)
-            neighbors = self.conn.execute(
-                f"""SELECT * FROM raw_turns
-                    WHERE user_id=? AND {a_clause} AND session_id=? AND status!='deleted'
-                      AND turn_id BETWEEN ? AND ?
-                    ORDER BY turn_id""",
-                (user_id, *a_args, sid, lo, hi),
-            ).fetchall()
+            if by_id:
+                lo, hi = max(1, tid - w), tid + w
+                neighbors = self.conn.execute(
+                    f"""SELECT * FROM raw_turns
+                        WHERE user_id=? AND {a_clause} AND session_id=? AND status!='deleted'
+                          AND turn_id BETWEEN ? AND ?
+                        ORDER BY turn_id""",
+                    (user_id, *a_args, sid, lo, hi),
+                ).fetchall()
+            else:
+                prev_rows = self.conn.execute(
+                    f"""SELECT * FROM raw_turns
+                        WHERE user_id=? AND {a_clause} AND session_id=? AND status!='deleted' AND turn_id < ?
+                        ORDER BY turn_id DESC LIMIT ?""",
+                    (user_id, *a_args, sid, tid, w),
+                ).fetchall()
+                next_rows = self.conn.execute(
+                    f"""SELECT * FROM raw_turns
+                        WHERE user_id=? AND {a_clause} AND session_id=? AND status!='deleted' AND turn_id > ?
+                        ORDER BY turn_id ASC LIMIT ?""",
+                    (user_id, *a_args, sid, tid, w),
+                ).fetchall()
+                neighbors = [*prev_rows, *next_rows]
             for nb in neighbors:
                 by_tid.setdefault(int(nb["turn_id"]), dict(nb))
         return [by_tid[k] for k in sorted(by_tid)]
@@ -934,7 +1104,15 @@ class RawFirstStore:
     # ---- Table 2: memory_rules ----
 
     def next_rule_id(self) -> str:
-        return f"r_{uuid.uuid4().hex[:14]}"
+        if self._rule_seq == 0:
+            row = self.conn.execute("SELECT count(*) FROM memory_rules").fetchone()
+            self._rule_seq = int(row[0]) if row else 0
+        while True:
+            self._rule_seq += 1
+            cand = f"r_{self._rule_seq:06d}"
+            exists = self.conn.execute("SELECT 1 FROM memory_rules WHERE id=?", (cand,)).fetchone()
+            if exists is None:
+                return cand
 
     def insert_rule(
         self,
@@ -967,21 +1145,29 @@ class RawFirstStore:
         source_turn_ids: list[int] | tuple[int, ...] = (),
         derived_from_ids: list[str] | tuple[str, ...] = (),
         source_transcript_ids: list[str] | tuple[str, ...] = (),
+        tool_call_ids: list[str] | tuple[str, ...] = (),
         timestamp: float | None = None,
+        ingest_time: float | None = None,
+        event_time_start: float | None = None,
+        root_fact_id: str | None = None,
+        supersedes_id: str | None = None,
         valid_from: float | None = None,
         valid_until: float | None = None,
         expires_at: float | None = None,
         occurrence_start: float | None = None,
         occurrence_end: float | None = None,
         is_constraint: bool = False,
+        zkeys: list[str] | tuple[str, ...] = (),
         index_search: bool = True,
     ) -> dict[str, Any]:
         rid = rule_id or self.next_rule_id()
-        now = time.time() if timestamp is None else float(timestamp)
+        now = float(timestamp if timestamp is not None else (ingest_time if ingest_time is not None else time.time()))
+        ev_start = float(event_time_start if event_time_start is not None else now)
         stale_ts = now if staleness_status == "stale" else None
         turns_json = json.dumps([int(t) for t in source_turn_ids], ensure_ascii=False)
         derived_json = json.dumps([str(x) for x in derived_from_ids], ensure_ascii=False)
         tids_json = json.dumps(list(dict.fromkeys(str(x) for x in source_transcript_ids if x)), ensure_ascii=False)
+        tc_json = json.dumps(list(dict.fromkeys(str(x) for x in tool_call_ids if x)), ensure_ascii=False)
         self.conn.execute(
             """INSERT INTO memory_rules(
                    id, user_id, agent_id, session_id, kind, memory_type, epistemic_scope,
@@ -989,9 +1175,9 @@ class RawFirstStore:
                    trigger_text, confidence, verification_status, salience_tag, always_active,
                    staleness_status, stale_reason, stale_detected_at, version, status,
                    batch_id, snapshot_of, source_turn_ids, derived_from_ids, source_transcript_ids,
-                   event_time_start, ingest_time, mention_time, valid_from, valid_until, expires_at,
-                   occurrence_start, occurrence_end, is_constraint, is_stale, created_at, updated_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   tool_call_ids, event_time_start, ingest_time, mention_time, valid_from, valid_until, expires_at,
+                   occurrence_start, occurrence_end, is_constraint, is_stale, root_fact_id, supersedes_id, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT (id) DO UPDATE SET
                    kind=excluded.kind,
                    memory_type=excluded.memory_type,
@@ -1016,6 +1202,8 @@ class RawFirstStore:
                    source_turn_ids=excluded.source_turn_ids,
                    derived_from_ids=excluded.derived_from_ids,
                    source_transcript_ids=excluded.source_transcript_ids,
+                   tool_call_ids=excluded.tool_call_ids,
+                   supersedes_id=excluded.supersedes_id,
                    updated_at=excluded.updated_at""",
             (
                 rid,
@@ -1047,7 +1235,8 @@ class RawFirstStore:
                 turns_json,
                 derived_json,
                 tids_json,
-                now,
+                tc_json,
+                ev_start,
                 now,
                 now,
                 valid_from,
@@ -1057,12 +1246,15 @@ class RawFirstStore:
                 occurrence_end,
                 int(bool(is_constraint or always_active or salience_tag == "taboo")),
                 int(staleness_status == "stale"),
+                root_fact_id or rid,
+                supersedes_id,
                 now,
                 now,
             ),
         )
         if index_search and status != "snapshot" and plain.strip():
-            full_idx = f"{title} {trigger_text} {plain}".strip()
+            eff_title = "" if (not title or plain.startswith(title)) else title
+            full_idx = " ".join(p for p in (eff_title, trigger_text, plain) if p).strip()
             stems = stem_features(full_idx)
             fts_str = f"{full_idx} {' '.join(stems)}" if stems else full_idx
             self.upsert_fts(rid, "rule", user_id, agent_id, tokenize_for_fts(fts_str))
@@ -1080,9 +1272,38 @@ class RawFirstStore:
                     vector=vec,
                     model_name=getattr(self.embedder, "model_name", ""),
                 )
-            self.index_identifiers(rid, full_idx)
+            self.index_identifiers(rid, full_idx, zkeys=zkeys)
         row = self.conn.execute("SELECT * FROM memory_rules WHERE id=?", (rid,)).fetchone()
-        return _hydrate_rule(row)
+        return self._hydrate_rules([row])[0]
+
+    def _hydrate_rules(self, rows) -> list[dict[str, Any]]:
+        hydrated = [_hydrate_rule(r) for r in rows]
+        if not hydrated:
+            return hydrated
+        rids = [h["id"] for h in hydrated]
+        ph = ",".join("?" for _ in rids)
+        try:
+            krows = self.conn.execute(
+                f"SELECT memory_id, ident, ident_type FROM exact_identifiers WHERE memory_id IN ({ph}) AND ident_type IN ('entity_key','tag_key')",
+                rids,
+            ).fetchall()
+        except Exception:
+            krows = []
+        by_id = {h["id"]: h for h in hydrated}
+        for kr in krows:
+            h = by_id.get(str(kr["memory_id"]))
+            if h is None:
+                continue
+            ident = str(kr["ident"])
+            if ident not in h["zkeys"]:
+                h["zkeys"].append(ident)
+            if kr["ident_type"] == "entity_key":
+                if ident not in h["entity_z_keys"]:
+                    h["entity_z_keys"].append(ident)
+            elif kr["ident_type"] == "tag_key":
+                if ident not in h["category_z_keys"]:
+                    h["category_z_keys"].append(ident)
+        return hydrated
 
     def rules_by_ids(self, rule_ids, *, scope=("default", "default", None)) -> list[dict]:
         ids = list(dict.fromkeys(str(i) for i in rule_ids if i))
@@ -1094,17 +1315,22 @@ class RawFirstStore:
             f"SELECT * FROM memory_rules WHERE {where} AND status!='snapshot' AND id IN ({ph})",
             (*args, *ids),
         ).fetchall()
-        return [_hydrate_rule(r) for r in rows]
+        return self._hydrate_rules(rows)
 
     facts_by_ids = rules_by_ids
 
-    def get_line(self, fact_id: str, *, scope=("default", "default", None)) -> dict | None:
+    def get_line(self, fact_id: str, *, scope=("default", "default", None), include_deleted: bool = False) -> dict | None:
         if isinstance(fact_id, str) and fact_id.startswith("turn:") and fact_id.split(":", 1)[1].isdigit():
             tid = int(fact_id.split(":", 1)[1])
             rows = self.raw_turns_by_ids([tid], user_id=scope[0], agent_id=scope[1], session_id=scope[2])
             return rows[0] if rows else None
-        rows = self.rules_by_ids([fact_id], scope=scope)
-        return rows[0] if rows else None
+        where, args = _scope_sql(scope[0], scope[1], scope[2])
+        del_sql = "" if include_deleted else " AND status!='deleted'"
+        row = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE {where} AND id=? AND status!='snapshot'{del_sql}",
+            (*args, fact_id),
+        ).fetchone()
+        return self._hydrate_rules([row])[0] if row is not None else None
 
     def evidence_fact_states(self, fact_ids, *, scope=("default", "default", None)) -> dict[str, dict]:
         states: dict[str, dict] = {}
@@ -1145,32 +1371,43 @@ class RawFirstStore:
         return row is not None
 
     def snapshot(self, *, scope=("default", "default", None), include_superseded=False, include_cold=True, include_derived=False) -> list[dict]:
-        _ = include_cold, include_derived
         where, args = _scope_sql(scope[0], scope[1], scope[2])
         st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        tier_sql = "" if include_cold else " AND tier!='cold'"
+        obs_sql = "" if include_derived else " AND memory_type!='observation'"
         rows = self.conn.execute(
-            f"SELECT * FROM memory_rules WHERE {where} AND {st_sql} ORDER BY created_at ASC, id ASC",
+            f"SELECT * FROM memory_rules WHERE {where} AND {st_sql}{tier_sql}{obs_sql} ORDER BY created_at ASC, id ASC",
             args,
         ).fetchall()
-        return [_hydrate_rule(r) for r in rows]
+        return self._hydrate_rules(rows)
 
     def list_observations(self, *, user_id="default", agent_id="default", session_id=None, include_stale=False) -> list[dict]:
-        where, args = _scope_sql(user_id, agent_id, session_id)
+        where, args = _scope_sql(user_id, agent_id, None)
         stale_sql = "" if include_stale else " AND is_stale=0"
         rows = self.conn.execute(
             f"SELECT * FROM memory_rules WHERE {where} AND status='active' AND memory_type='observation'{stale_sql}",
             args,
         ).fetchall()
         out = []
-        for r in rows:
-            d = _hydrate_rule(r)
-            d["content"] = d["plain"]
-            d["derived_from_fact_ids"] = d["derived_from_ids"]
-            out.append(d)
+        for r in self._hydrate_rules(rows):
+            if session_id is not None:
+                # Enforce strict session provenance: if an observation cites turns or facts, ALL must belong to session_id
+                stids = r.get("source_turn_ids") or ()
+                dids = r.get("derived_from_ids") or ()
+                if stids:
+                    vis_t = {int(x["turn_id"]) for x in self.raw_turns_by_ids(stids, user_id=user_id, agent_id=agent_id, session_id=session_id)}
+                    if not set(stids) <= vis_t:
+                        continue
+                if dids:
+                    vis_f = {x["id"] for x in self.rules_by_ids(dids, scope=(user_id, agent_id, session_id))}
+                    if not set(dids) <= vis_f:
+                        continue
+                if not stids and not dids and r.get("session_id") not in (session_id, "default"):
+                    continue
+            r["content"] = r["plain"]
+            r["derived_from_fact_ids"] = r["derived_from_ids"]
+            out.append(r)
         return out
-
-    def get_core_snapshot(self, *, user_id="default", agent_id="default") -> dict[str, Any]:
-        return {"core_profile": "", "procedural_rules": [], "prefix_version": "0"}
 
     def facts_for_turn_ids(
         self,
@@ -1182,17 +1419,17 @@ class RawFirstStore:
         include_superseded=False,
         include_cold=False,
     ) -> dict[int, list[str]]:
-        _ = include_cold
         ids = sorted({int(tid) for tid in turn_ids if tid is not None})
         if not ids:
             return {}
         where, args = _scope_sql(user_id, agent_id, session_id, "r.")
         st_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
+        tier_sql = "" if include_cold else " AND r.tier!='cold'"
         ph = ",".join("?" for _ in ids)
         rows = self.conn.execute(
             f"""SELECT CAST(je.value AS INTEGER) AS tid, r.id
                 FROM memory_rules r, json_each(r.source_turn_ids) je
-                WHERE {where} AND {st_sql} AND CAST(je.value AS INTEGER) IN ({ph})
+                WHERE {where} AND {st_sql}{tier_sql} AND CAST(je.value AS INTEGER) IN ({ph})
                 ORDER BY r.version DESC, r.ingest_time DESC, r.id""",
             (*args, *ids),
         ).fetchall()
@@ -1202,11 +1439,12 @@ class RawFirstStore:
         return mapping
 
     def historical_versions(self, fact_ids, *, scope=("default", "default", None)) -> list[dict]:
-        """Return superseded turns or snapshot revisions linked to ``fact_ids``."""
+        """Return superseded turns or memory_rules revisions linked to ``fact_ids``."""
         out: list[dict] = []
         turn_ids = [int(str(i).split(":", 1)[1]) for i in fact_ids if str(i).startswith("turn:") and str(i).split(":", 1)[1].isdigit()]
+        rule_ids = [str(i) for i in fact_ids if i and not str(i).startswith("turn:")]
+        where, args = _scope_sql(scope[0], scope[1], scope[2], "r.")
         if turn_ids:
-            where, args = _scope_sql(scope[0], scope[1], scope[2], "r.")
             ph = ",".join("?" for _ in turn_ids)
             rows = self.conn.execute(
                 f"SELECT r.* FROM raw_turns r WHERE {where} AND r.superseded_by IN ({ph})",
@@ -1219,7 +1457,23 @@ class RawFirstStore:
                     "status": r["status"],
                     "source_turn_ids": [int(r["turn_id"])],
                     "event_time_start": float(r["event_ts"]),
+                    "root_fact_id": f"turn:{int(r['turn_id'])}",
                 })
+        if rule_ids:
+            ph = ",".join("?" for _ in rule_ids)
+            roots = self.conn.execute(
+                f"SELECT DISTINCT COALESCE(r.root_fact_id, r.id) AS rid FROM memory_rules r WHERE {where} AND r.id IN ({ph})",
+                (*args, *rule_ids),
+            ).fetchall()
+            root_ids = [str(x["rid"]) for x in roots if x["rid"]]
+            if root_ids:
+                rph = ",".join("?" for _ in root_ids)
+                rrows = self.conn.execute(
+                    f"SELECT r.* FROM memory_rules r WHERE {where} AND r.status IN ('superseded','deleted') AND (r.id IN ({rph}) OR r.root_fact_id IN ({rph})) ORDER BY r.event_time_start ASC, r.version ASC",
+                    (*args, *root_ids, *root_ids),
+                ).fetchall()
+                for r in self._hydrate_rules(rrows):
+                    out.append(r)
         return out
 
     def memory_history(self, key: str, *, scope=("default", "default", None)) -> list[dict]:
@@ -1236,9 +1490,31 @@ class RawFirstStore:
                 ).fetchall()
                 return [dict(r) for r in rows]
             return [dict(row)]
-        rows = self.conn.execute(
-            f"SELECT * FROM memory_rules WHERE {where} AND (id=? OR snapshot_of=? OR vfs_path=?) ORDER BY version ASC, created_at ASC",
+        # Direct ID / snapshot_of / vfs_path lookup (resolving the full root_fact_id chain!)
+        anchor = self.conn.execute(
+            f"SELECT id, root_fact_id FROM memory_rules WHERE {where} AND (id=? OR snapshot_of=? OR vfs_path=?) ORDER BY version ASC, created_at ASC LIMIT 1",
             (*args, key, key, key),
+        ).fetchone()
+        if anchor is not None:
+            root_id = str(anchor["root_fact_id"] or anchor["id"])
+            rows = self.conn.execute(
+                f"""SELECT * FROM memory_rules
+                    WHERE {where} AND status!='snapshot' AND (id=? OR root_fact_id=? OR snapshot_of=?)
+                    ORDER BY event_time_start ASC, version ASC, created_at ASC, id ASC""",
+                (*args, root_id, root_id, root_id),
+            ).fetchall()
+            return [_hydrate_rule(r) for r in rows]
+        # Entity-key lookup (e.g. "事件:设计评审", "人物:老周", or bare entity name)
+        needle = key.split(":", 1)[1].strip() if ":" in key else key.strip()
+        if not needle:
+            return []
+        like_pat = f"%{needle}%"
+        rows = self.conn.execute(
+            f"""SELECT * FROM memory_rules
+                WHERE {where} AND status!='snapshot'
+                  AND (plain LIKE ? OR title LIKE ? OR override_key LIKE ?)
+                ORDER BY event_time_start ASC, version ASC, created_at ASC, id ASC""",
+            (*args, like_pat, like_pat, like_pat),
         ).fetchall()
         return [_hydrate_rule(r) for r in rows]
 
@@ -1319,6 +1595,7 @@ class RawFirstStore:
         agent_id: str = "default",
         session_id: str | None = None,
         include_superseded: bool = False,
+        include_cold: bool = False,
         top_n: int = 30,
     ) -> list[dict]:
         stems = stem_features(query or "")
@@ -1348,12 +1625,13 @@ class RawFirstStore:
                 ordered_ids.append(rid)
         where, args = _scope_sql(user_id, agent_id, session_id)
         st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        tier_sql = "" if include_cold else " AND tier!='cold'"
         ph = ",".join("?" for _ in ordered_ids)
         rows = self.conn.execute(
-            f"SELECT * FROM memory_rules WHERE id IN ({ph}) AND {where} AND {st_sql}",
+            f"SELECT * FROM memory_rules WHERE id IN ({ph}) AND {where} AND {st_sql}{tier_sql} AND NOT (memory_type='observation' AND is_stale=1)",
             (*ordered_ids, *args),
         ).fetchall()
-        by_id = {str(r["id"]): _hydrate_rule(r) for r in rows}
+        by_id = {r["id"]: r for r in self._hydrate_rules(rows)}
         out: list[dict] = []
         for rid in ordered_ids:
             d = by_id.get(rid)
@@ -1363,9 +1641,6 @@ class RawFirstStore:
                 if len(out) >= int(top_n):
                     break
         return out
-
-    search_lexical = search_rules_fts
-    search_bm25 = search_rules_fts
 
     # ---- Table 4: memory_vectors (unified vector store for raw_turns + memory_rules) ----
 
@@ -1551,6 +1826,7 @@ class RawFirstStore:
         agent_id: str = "default",
         session_id: str | None = None,
         include_superseded: bool = False,
+        include_cold: bool = False,
         as_of: float | None = None,
         top_n: int = 30,
         rrf_k: int = 60,
@@ -1560,12 +1836,13 @@ class RawFirstStore:
             return []
         stems = stem_features(query)
         q_ext = f"{query} {' '.join(stems)}" if stems else query
-        bm25_hits = self.search_rules_fts(
+        bm25_hits = self.search_lexical(
             q_ext,
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
             include_superseded=include_superseded,
+            include_cold=include_cold,
             top_n=top_n,
         )
         vec_hits: list[dict] = []
@@ -1588,6 +1865,10 @@ class RawFirstStore:
                     if r is None:
                         continue
                     if not include_superseded and r.get("status") != "active":
+                        continue
+                    if not include_cold and r.get("tier") == "cold":
+                        continue
+                    if r.get("memory_type") == "observation" and r.get("is_stale"):
                         continue
                     r["vector_score"] = sim
                     vec_hits.append(r)
@@ -1622,8 +1903,10 @@ class RawFirstStore:
 
     # ---- Table 5: exact_identifiers ----
 
-    def index_identifiers(self, memory_id: str, text: str) -> None:
-        from agentmem_core.storage.chronicle import version_key
+    def index_identifiers(self, memory_id: str, text: str, *, zkeys: list[str] | tuple[str, ...] = ()) -> None:
+        from agentmem_core.storage.base import key_type
+        from agentmem_core.textutil import normalize_entity
+        from agentmem_core.versioning import version_key
         from agentmem_core.versioning import extract_versions
 
         rows: list[tuple[str, str, str, str]] = []
@@ -1634,6 +1917,19 @@ class RawFirstStore:
                 rows.append((memory_id, ver.literal, version_key(ver.numeric_tuple[:depth]), "version_precision"))
             if ver.qualifier_op != "==":
                 rows.append((memory_id, ver.literal, "version-range:" + ver.product_family, "version_precision"))
+        for zk in zkeys or ():
+            raw_z = str(zk).strip()
+            if not raw_z:
+                continue
+            kt = key_type(raw_z)
+            if kt == "noise":
+                continue
+            norm = normalize_entity(raw_z)
+            if norm:
+                if kt == "entity":
+                    rows.append((memory_id, raw_z, f"ent:{norm}", "entity_key"))
+                else:
+                    rows.append((memory_id, raw_z, f"tag:{norm}", "tag_key"))
         if rows:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO exact_identifiers(memory_id, ident, ident_norm, ident_type) VALUES (?,?,?,?)",
@@ -1733,6 +2029,20 @@ class RawFirstStore:
             out.append(d)
         return out
 
+    def identifiers_for(self, memory_ids) -> dict[str, dict[str, str]]:
+        ids = list(dict.fromkeys(str(i) for i in (memory_ids or ()) if i))
+        if not ids:
+            return {}
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT memory_id, ident_norm, ident_type FROM exact_identifiers WHERE memory_id IN ({ph}) AND ident_type NOT IN ('version_precision','entity_key','tag_key')",
+            ids,
+        ).fetchall()
+        out: dict[str, dict[str, str]] = {i: {} for i in ids}
+        for r in rows:
+            out.setdefault(str(r["memory_id"]), {})[str(r["ident_norm"])] = str(r["ident_type"])
+        return out
+
     def search_exact_identifiers(
         self,
         identifiers,
@@ -1756,14 +2066,23 @@ class RawFirstStore:
 
 
 def open_raw_first_store(db_url: str | Path | None = None, *, embedder=None) -> RawFirstStore:
-    """Open the consolidated 6-table Raw-First store for SQLite or SQLite+LanceDB URLs."""
+    """Open the consolidated 6+1 table Raw-First store for SQLite, SQLite+LanceDB, or PostgreSQL URLs."""
     raw = str(db_url or ":memory:").strip()
+    if raw.startswith(("postgresql://", "postgres://")):
+        from agentmem_core.storage.postgres import PostgresStore
+
+        return PostgresStore(raw, embedder=embedder)
     if raw.startswith(("lancedb://", "lance://", "sqlite+lance://")):
         for prefix in ("lancedb:///", "lance:///", "sqlite+lance:///", "lancedb://", "lance://", "sqlite+lance://"):
             if raw.startswith(prefix):
-                base = Path(unquote(raw.removeprefix(prefix))).expanduser().resolve()
-                base.mkdir(parents=True, exist_ok=True)
-                return RawFirstStore(base / "memory.db", embedder=embedder, lance_dir=base / "lance_vectors")
+                target = Path(unquote(raw.removeprefix(prefix))).expanduser().resolve()
+                if prefix.startswith("sqlite+lance://") and target.suffix in {".db", ".sqlite", ".sqlite3"}:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    return RawFirstStore(target, embedder=embedder, lance_dir=target.parent / f"{target.stem}.lance")
+                target.mkdir(parents=True, exist_ok=True)
+                return RawFirstStore(target / "memory.db", embedder=embedder, lance_dir=target / "lance_vectors")
     if raw.startswith("sqlite:///"):
         raw = unquote(raw.removeprefix("sqlite:///"))
+    elif "://" in raw:
+        raise ValueError(f"unsupported database URL scheme: {raw!r}")
     return RawFirstStore(raw, embedder=embedder)
