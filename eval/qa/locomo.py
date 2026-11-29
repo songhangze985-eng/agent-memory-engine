@@ -23,7 +23,7 @@ LOCOMO_CATEGORIES = [
 
 
 def _worker(args):
-    turns, qas, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config = args
+    turns, qas, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config, embedder_spec = args
     return evaluate_group_qa(
         turns,
         qas,
@@ -33,6 +33,7 @@ def _worker(args):
         consolidate=consolidate,
         token_budget=token_budget,
         recall_config=recall_config,
+        embedder_spec=embedder_spec,
     )
 
 
@@ -52,6 +53,7 @@ def run_locomo_qa(
     dev_ratio: float = 0.25,
     protocol_path: Path | None = None,
     recall_config=None,
+    embedder_spec: str | None = None,
 ) -> dict[str, Any]:
     data = json.loads(dataset_path.read_text(encoding="utf-8"))
     pool_rows = [
@@ -97,12 +99,13 @@ def run_locomo_qa(
                     unanswerable=(cat_id == 5),
                 )
             )
-        tasks.append((turns, qas, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config))
+        tasks.append((turns, qas, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config, embedder_spec))
 
-    if workers <= 1:
+    eff_workers = 1 if (embedder_spec and embedder_spec not in {"hash", "tfidf", "default", "offline"}) else workers
+    if eff_workers <= 1:
         nested = [_worker(t) for t in tasks]
     else:
-        with ProcessPoolExecutor(workers) as pool:
+        with ProcessPoolExecutor(eff_workers) as pool:
             nested = list(pool.map(_worker, tasks))
     items = [r for batch in nested for r in batch]
 
@@ -124,7 +127,14 @@ def run_locomo_qa(
         if engine_kind in {"full_context", "turn_rrf"}
         else ("CalibratedLocalReranker" if engine_kind not in {"v2_session_md", "v2_turn_md"} else "VFS_W_verified_x_W_recency")
     )
-    embedder_name = "none" if engine_kind == "full_context" else "HashedTfidfEmbedder"
+    if engine_kind == "full_context":
+        embedder_name = "none"
+    elif embedder_spec:
+        from agentmem_core.embeddings import resolve_embedder
+
+        embedder_name = getattr(resolve_embedder(embedder_spec), "model_name", str(embedder_spec))
+    else:
+        embedder_name = "HashedTfidfEmbedder"
     prov = build_provenance(
         engine=engine_kind,
         embedder=embedder_name,

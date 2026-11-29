@@ -11,6 +11,8 @@ Schema (6 core memory tables + 1 lightweight system runtime table):
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import sqlite3
 import time
@@ -23,6 +25,7 @@ from urllib.parse import unquote
 import numpy as np
 
 from agentmem_core.chrono import resolve_temporal_spans
+from agentmem_core.embeddings import encode_query_vector, is_neural_embedder, resolve_embedder
 from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.linguistics import index_text, stem_features
 from agentmem_core.textutil import (
@@ -286,21 +289,31 @@ class RawFirstStore:
     RUNTIME_TABLES = frozenset({"runtime_state"})
     ALL_TABLES = CORE_TABLES | RUNTIME_TABLES
 
-    def __init__(self, path: str | Path = ":memory:", *, embedder=None, lance_dir: str | Path | None = None):
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        embedder=None,
+        lance_dir: str | Path | None = None,
+        max_vector_cache_mb: float = 128.0,
+    ):
         self.path = str(path)
-        self.embedder = embedder if hasattr(embedder, "encode") and hasattr(embedder, "model_name") else HashedTfidfEmbedder()
+        self.embedder = resolve_embedder(embedder)
         self.fallback_embedder = HashedTfidfEmbedder()
         self.lance_dir = Path(lance_dir) if lance_dir is not None else None
         self._lance_db = None
+        self._lance_tables: dict[str, Any] = {}
         self._write_depth = 0
         self._vec_version = 0
+        self._max_mat_cache_bytes = max(4 * 1024 * 1024, int(float(max_vector_cache_mb) * 1024 * 1024))
+        self._mat_cache_bytes = 0
         # In-memory incremental vector cache keyed by (user_id, agent_id, doc_type, model_name)
         self._vec_mem: dict[tuple[str, str, str, str], dict[str, tuple[str, str, float | None, np.ndarray]]] = {}
         self._vec_loaded: set[tuple[str, str, str, str]] = set()
-        self._mat_cache: dict[
+        self._mat_cache: OrderedDict[
             tuple[str, tuple[str, ...], str, str | None, str],
             tuple[int, list[str], dict[str, str], dict[str, float | None], np.ndarray],
-        ] = {}
+        ] = OrderedDict()
 
         self.conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -365,7 +378,181 @@ class RawFirstStore:
         self.conn.commit()
 
     def close(self) -> None:
+        self._lance_tables.clear()
+        self._lance_db = None
         self.conn.close()
+
+    # ---- Optional LanceDB ANN vector sidecar helpers ----
+
+    @staticmethod
+    def _lance_escape(val: str) -> str:
+        return str(val).replace("'", "''")
+
+    @staticmethod
+    def _lance_table_name(model_name: str, dim: int) -> str:
+        digest = hashlib.sha256(f"{model_name}:{dim}".encode("utf-8")).hexdigest()[:12]
+        return f"mem_vecs_{dim}_{digest}"
+
+    def _get_lance_db(self):
+        if self.lance_dir is None:
+            return None
+        if self._lance_db is not None:
+            return self._lance_db
+        try:
+            import lancedb
+
+            self.lance_dir.mkdir(parents=True, exist_ok=True)
+            self._lance_db = lancedb.connect(str(self.lance_dir))
+            return self._lance_db
+        except Exception:
+            return None
+
+    @staticmethod
+    def _lance_list_table_names(db) -> set[str]:
+        if hasattr(db, "list_tables"):
+            resp = db.list_tables()
+            names = getattr(resp, "tables", resp)
+            return set(names or ())
+        return set(db.table_names())
+
+    def _get_lance_table(self, model_name: str, dim: int, *, create_row: dict[str, Any] | None = None):
+        db = self._get_lance_db()
+        if db is None:
+            return None
+        tname = self._lance_table_name(model_name, dim)
+        if tname in self._lance_tables:
+            return self._lance_tables[tname]
+        existing = self._lance_list_table_names(db)
+        if tname in existing:
+            tbl = db.open_table(tname)
+            self._lance_tables[tname] = tbl
+            return tbl
+        if create_row is None:
+            return None
+        import pyarrow as pa
+
+        schema = pa.schema([
+            pa.field("doc_id", pa.string()),
+            pa.field("doc_type", pa.string()),
+            pa.field("user_id", pa.string()),
+            pa.field("agent_id", pa.string()),
+            pa.field("session_id", pa.string()),
+            pa.field("scope_key", pa.string()),
+            pa.field("occurrence_start", pa.float64()),
+            pa.field("model_name", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), int(dim))),
+        ])
+        tbl = db.create_table(tname, data=[create_row], schema=schema)
+        self._lance_tables[tname] = tbl
+        return tbl
+
+    def _lance_upsert(
+        self,
+        doc_id: str,
+        doc_type: str,
+        *,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        scope_key: str,
+        occurrence_start: float | None,
+        vec: np.ndarray,
+        model_name: str,
+    ) -> None:
+        if self.lance_dir is None:
+            return
+        row = {
+            "doc_id": doc_id,
+            "doc_type": doc_type,
+            "user_id": user_id,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "scope_key": scope_key,
+            "occurrence_start": float(occurrence_start) if occurrence_start is not None else float("nan"),
+            "model_name": model_name,
+            "vector": vec.astype(np.float32, copy=False).tolist(),
+        }
+        try:
+            db = self._get_lance_db()
+            if db is None:
+                return
+            tname = self._lance_table_name(model_name, int(vec.size))
+            if tname not in self._lance_tables and tname not in self._lance_list_table_names(db):
+                self._get_lance_table(model_name, int(vec.size), create_row=row)
+                return
+            tbl = self._get_lance_table(model_name, int(vec.size))
+            if tbl is None:
+                return
+            tbl.delete(f"doc_id = '{self._lance_escape(doc_id)}'")
+            tbl.add([row])
+        except Exception:
+            pass
+
+    def _lance_delete(self, doc_id: str) -> None:
+        db = self._get_lance_db()
+        if db is None:
+            return
+        pred = f"doc_id = '{self._lance_escape(doc_id)}'"
+        try:
+            for tname in sorted(self._lance_list_table_names(db)):
+                if not tname.startswith("mem_vecs_"):
+                    continue
+                tbl = self._lance_tables.get(tname) or db.open_table(tname)
+                self._lance_tables[tname] = tbl
+                tbl.delete(pred)
+        except Exception:
+            pass
+
+    def _lance_search(
+        self,
+        q: np.ndarray,
+        *,
+        doc_type: str,
+        user_id: str,
+        aids: tuple[str, ...],
+        session_id: str | None,
+        model_name: str,
+        top_n: int,
+    ) -> list[tuple[str, float, str, float | None]] | None:
+        if self.lance_dir is None:
+            return None
+        tbl = self._get_lance_table(model_name, int(q.size))
+        if tbl is None:
+            return None
+        try:
+            esc = self._lance_escape
+            if len(aids) == 1:
+                a_pred = f"agent_id = '{esc(aids[0])}'"
+            else:
+                a_pred = "agent_id IN (" + ", ".join(f"'{esc(a)}'" for a in aids) + ")"
+            clauses = [
+                f"user_id = '{esc(user_id)}'",
+                a_pred,
+                f"doc_type = '{esc(doc_type)}'",
+                f"model_name = '{esc(model_name)}'",
+            ]
+            if session_id is not None:
+                clauses.append(f"session_id = '{esc(session_id)}'")
+            where_sql = " AND ".join(clauses)
+            rows = (
+                tbl.search(q.astype(np.float32, copy=False).tolist())
+                .metric("cosine")
+                .where(where_sql, prefilter=True)
+                .limit(int(top_n) + 12)
+                .to_list()
+            )
+            out: list[tuple[str, float, str, float | None]] = []
+            for r in rows:
+                dist = float(r.get("_distance", 1.0))
+                sim = 1.0 - dist
+                if sim <= 0.0:
+                    continue
+                raw_occ = r.get("occurrence_start")
+                occ = None if (raw_occ is None or raw_occ != raw_occ) else float(raw_occ)
+                out.append((str(r["doc_id"]), sim, str(r.get("scope_key") or f"user:{user_id}"), occ))
+            return out
+        except Exception:
+            return None
 
     def table_names(self) -> list[str]:
         rows = self.conn.execute(
@@ -880,7 +1067,8 @@ class RawFirstStore:
             fts_str = f"{full_idx} {' '.join(stems)}" if stems else full_idx
             self.upsert_fts(rid, "rule", user_id, agent_id, tokenize_for_fts(fts_str))
             if self.embedder is not None:
-                vec = self.embedder.encode([fts_str])[0]
+                vec_input = full_idx if is_neural_embedder(self.embedder) else fts_str
+                vec = self.embedder.encode([vec_input])[0]
                 self.upsert_vector(
                     rid,
                     "rule",
@@ -1212,23 +1400,40 @@ class RawFirstStore:
                    model_name=excluded.model_name""",
             (doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, int(arr.size), arr.tobytes(), model_name),
         )
-        key = (user_id, agent_id, doc_type, model_name)
-        self._vec_mem.setdefault(key, {})[doc_id] = (
-            session_id,
-            scope_key,
-            occurrence_start,
-            arr.astype(np.float32, copy=False),
-        )
+        arr_f32 = arr.astype(np.float32, copy=False)
+        if self.lance_dir is not None:
+            self._lance_upsert(
+                doc_id,
+                doc_type,
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                scope_key=scope_key,
+                occurrence_start=occurrence_start,
+                vec=arr_f32,
+                model_name=model_name,
+            )
+        else:
+            key = (user_id, agent_id, doc_type, model_name)
+            self._vec_mem.setdefault(key, {})[doc_id] = (
+                session_id,
+                scope_key,
+                occurrence_start,
+                arr_f32,
+            )
         self._vec_version += 1
 
     def delete_vector(self, doc_id: str) -> None:
         self.conn.execute("DELETE FROM memory_vectors WHERE doc_id=?", (doc_id,))
+        if self.lance_dir is not None:
+            self._lance_delete(doc_id)
         self.invalidate_vector_cache()
 
     def invalidate_vector_cache(self) -> None:
         self._vec_mem.clear()
         self._vec_loaded.clear()
         self._mat_cache.clear()
+        self._mat_cache_bytes = 0
         self._vec_version += 1
 
     def _ensure_vectors_loaded(self, user_id: str, agent_id: str, doc_type: str, model_name: str):
@@ -1271,12 +1476,25 @@ class RawFirstStore:
             return []
         self._sync_external_changes()
         aids = _normalize_agent_ids(agent_id)
+        if self.lance_dir is not None:
+            lance_hits = self._lance_search(
+                q,
+                doc_type=doc_type,
+                user_id=user_id,
+                aids=aids,
+                session_id=session_id,
+                model_name=model_name,
+                top_n=top_n,
+            )
+            if lance_hits is not None:
+                return lance_hits
         buckets = [self._ensure_vectors_loaded(user_id, aid, doc_type, model_name) for aid in aids]
         if not any(buckets):
             return []
         cache_key = (user_id, aids, doc_type, session_id, model_name)
         cached = self._mat_cache.get(cache_key)
         if cached is not None and cached[0] == self._vec_version:
+            self._mat_cache.move_to_end(cache_key)
             _, dids, scope_by_did, occ_by_did, mat = cached
         else:
             dids = []
@@ -1300,7 +1518,16 @@ class RawFirstStore:
             if not vecs:
                 return []
             mat = np.vstack(vecs).astype(np.float32, copy=False)
-            self._mat_cache[cache_key] = (self._vec_version, dids, scope_by_did, occ_by_did, mat)
+            if cache_key in self._mat_cache:
+                self._mat_cache_bytes -= int(self._mat_cache[cache_key][4].nbytes)
+                del self._mat_cache[cache_key]
+            mat_bytes = int(mat.nbytes)
+            while self._mat_cache and (self._mat_cache_bytes + mat_bytes > self._max_mat_cache_bytes):
+                _, evicted = self._mat_cache.popitem(last=False)
+                self._mat_cache_bytes = max(0, self._mat_cache_bytes - int(evicted[4].nbytes))
+            if mat_bytes <= self._max_mat_cache_bytes:
+                self._mat_cache[cache_key] = (self._vec_version, dids, scope_by_did, occ_by_did, mat)
+                self._mat_cache_bytes += mat_bytes
         if mat.shape[1] != q.size:
             return []
         sims = mat @ q
@@ -1343,7 +1570,8 @@ class RawFirstStore:
         )
         vec_hits: list[dict] = []
         if self.embedder is not None:
-            qv = np.asarray(self.embedder.encode([q_ext])[0], dtype=np.float32)
+            vec_q = query if is_neural_embedder(self.embedder) else q_ext
+            qv = encode_query_vector(self.embedder, vec_q)
             scored = self.search_vectors_by_type(
                 qv,
                 doc_type="rule",

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from eval.attribution.classify import ATTRIBUTION_BUCKETS, classify_failure, summarize_attribution
+from eval.attribution.classify import ATTRIBUTION_BUCKETS, classify_failure, classify_failure_detail, summarize_attribution
 from eval.evidence_ablation import Turn, retain_source_turn
 from eval.metrics import percentile
 from eval.paired import make_engine
@@ -20,6 +20,7 @@ from eval.retrieval.turn_level import (
     project_hit_to_turns,
     summarize_turn_retrieval,
 )
+from agentmem_core.embeddings import encode_query_vector, is_neural_embedder, resolve_embedder
 from agentmem_core.textutil import estimate_tokens
 from agentmem_core.vfs import VFSMemoryEngine
 
@@ -90,12 +91,14 @@ def _eval_v1_group(
     consolidate: bool = False,
     token_budget: int = TOKEN_BUDGET,
     recall_config=None,
+    embedder_spec: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run v1_standard, v1_chronicle, or unified engine over one dialogue group."""
+    emb = resolve_embedder(embedder_spec) if embedder_spec else None
     if engine_kind == "unified":
         from agentmem_core.core import UnifiedMemoryEngine
 
-        engine = UnifiedMemoryEngine(":memory:", config=recall_config)
+        engine = UnifiedMemoryEngine(":memory:", config=recall_config, vector=emb)
     else:
         engine = make_engine("mock")
 
@@ -107,6 +110,9 @@ def _eval_v1_group(
         turn_id_to_ref: dict[int, str] = {}
         turn_id_to_session: dict[int, str] = {}
         turn_texts: dict[str, str] = {t.ref: t.text for t in turns}
+        pre_vecs = None
+        if engine_kind == "unified" and is_neural_embedder(getattr(engine.store, "embedder", None)) and turns:
+            pre_vecs = engine.store.embedder.encode([t.text for t in turns])
         for ordinal, turn in enumerate(turns):
             if engine_kind == "unified":
                 rec = engine.ingest_turn(
@@ -116,6 +122,7 @@ def _eval_v1_group(
                     role=turn.role,
                     mention_time=turn.timestamp if turn.mention_time is None else turn.mention_time,
                     speaker=turn.speaker,
+                    precomputed_vector=pre_vecs[ordinal] if pre_vecs is not None else None,
                 )
             elif is_chronicle:
                 rec = retain_source_turn(engine, ordinal, turn)
@@ -276,7 +283,7 @@ def _eval_v1_group(
                 mcq_predicted=out.predicted_choice,
             )
 
-            bucket = classify_failure(
+            attr_detail = classify_failure_detail(
                 correct=verdict.correct,
                 unanswerable=q.unanswerable,
                 gold_turns=q.evidence_turns,
@@ -299,7 +306,8 @@ def _eval_v1_group(
                 "judge_score": verdict.score,
                 "judge_label": verdict.label,
                 "judge_reason": verdict.reason,
-                "attribution": bucket,
+                "attribution": attr_detail["bucket"],
+                "attribution_sub_cause": attr_detail["sub_cause"],
                 "injected_tokens": int((bundle.get("token_breakdown") or {}).get("total", 0)),
                 "retrieval_ms": round(retrieval_ms, 3),
                 **ret_metrics,
@@ -581,16 +589,16 @@ def _eval_turn_rrf_group(
     token_budget: int = TOKEN_BUDGET,
     top_k: int = 10,
     rrf_k: int = 60,
+    embedder_spec: str | None = None,
 ) -> list[dict[str, Any]]:
     """Step A Arm 2: Pure turn-level hybrid retrieval floor (BM25 + dense cosine fused via RRF; zero extraction/graph)."""
     import sqlite3
     import numpy as np
-    from agentmem_core.embeddings import HashedTfidfEmbedder
     from agentmem_core.textutil import tokenize_for_fts
 
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE VIRTUAL TABLE turn_fts USING fts5(ref UNINDEXED, content)")
-    embedder = HashedTfidfEmbedder()
+    embedder = resolve_embedder(embedder_spec)
     turn_by_idx = list(turns)
     ingested_turns = {t.ref for t in turns}
 
@@ -598,7 +606,7 @@ def _eval_turn_rrf_group(
     for idx, turn in enumerate(turn_by_idx):
         conn.execute("INSERT INTO turn_fts(rowid, ref, content) VALUES (?, ?, ?)", (idx, turn.ref, tokenize_for_fts(turn.text)))
     conn.commit()
-    vecs = np.asarray(embedder.encode(texts), dtype=np.float32) if texts else np.zeros((0, embedder.dim), dtype=np.float32)
+    vecs = np.asarray(embedder.encode(texts), dtype=np.float32) if texts else np.zeros((0, 384), dtype=np.float32)
 
     try:
         rows: list[dict[str, Any]] = []
@@ -623,7 +631,7 @@ def _eval_turn_rrf_group(
             # 2. Dense cosine top-50
             dense_order: list[int] = []
             if len(vecs) > 0:
-                q_vec = np.asarray(embedder.encode([q.question])[0], dtype=np.float32)
+                q_vec = encode_query_vector(embedder, q.question)
                 sims = vecs @ q_vec
                 top_n = min(50, len(vecs))
                 top_indices = np.argsort(-sims)[:top_n]
@@ -732,13 +740,14 @@ def evaluate_group_qa(
     consolidate: bool = False,
     token_budget: int = TOKEN_BUDGET,
     recall_config=None,
+    embedder_spec: str | None = None,
 ) -> list[dict[str, Any]]:
     reader = make_reader(llm_model)
     judge = make_judge(judge_model)
     if engine_kind == "full_context":
         return _eval_full_context_group(turns, questions, reader=reader, judge=judge)
     if engine_kind == "turn_rrf":
-        return _eval_turn_rrf_group(turns, questions, reader=reader, judge=judge, token_budget=token_budget)
+        return _eval_turn_rrf_group(turns, questions, reader=reader, judge=judge, token_budget=token_budget, embedder_spec=embedder_spec)
     if engine_kind in {"v2_session_md", "v2_turn_md"}:
         return _eval_vfs_group(turns, questions, engine_kind=engine_kind, reader=reader, judge=judge, token_budget=token_budget)
     if engine_kind in {"v1_standard", "v1_chronicle", "unified"}:
@@ -751,6 +760,7 @@ def evaluate_group_qa(
             consolidate=consolidate,
             token_budget=token_budget,
             recall_config=recall_config,
+            embedder_spec=embedder_spec,
         )
     raise ValueError(f"unsupported engine_kind: {engine_kind!r}")
 

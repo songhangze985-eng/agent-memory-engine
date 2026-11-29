@@ -458,6 +458,7 @@ class UnifiedMemoryEngine:
         repo_root: str | Path | None = None,
         metadata: dict | None = None,
         redact_secrets: bool | None = None,
+        precomputed_vector=None,
     ) -> dict:
         """Conversational ingest track (NO salience gate — maximizes conversational recall)."""
         sharing = self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
@@ -492,6 +493,7 @@ class UnifiedMemoryEngine:
             valid_from=valid_from,
             metadata=metadata,
             redact_secrets=redact_secrets,
+            precomputed_vector=precomputed_vector,
         )
         attached_anchors: list[dict] = []
         if anchors and not res.get("deduplicated"):

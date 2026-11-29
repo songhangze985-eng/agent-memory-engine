@@ -10,7 +10,7 @@ from agentmem_core.assembler import compact_evidence as _compact_evidence, fit_c
 from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.graph_enum import coverage_first_session_pack, enumerate_entity_graph_candidates
-from agentmem_core.core.plan import QueryPlan, RecallConfig, build_query_plan
+from agentmem_core.core.plan import QueryPlan, RecallConfig, build_query_plan, plan_with_llm_if_needed
 from agentmem_core.core.scopes import ScopeChain, apply_scope_precedence
 from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence
 from agentmem_core.core.text import stem_terms
@@ -154,12 +154,16 @@ def _resolve_cross_session_updates(ranked: list[dict], query: str, qplan: QueryP
             diff_nums = bool(nums_i and nums_j and nums_i != nums_j)
             has_cue = bool(_UPDATE_TURN_CUE.search(newer_snip))
             # Fire when BOTH query-focused sentences express competing values for the same user predicate:
-            # 1) Same attribute, OR
+            # 1) Same attribute or slot_key, OR
             # 2) State/count question + differing numeric values + shared >=2 query content stems, OR
-            # 3) High sentence-level template overlap (>=0.28) + update cue or differing numbers
+            # 3) Explicit update query + update cue in newer session + shared >=2 query stems, OR
+            # 4) High sentence-level template overlap (>=0.28) + update cue or differing numbers
+            same_slot = bool(fi.get("slot_key") and fi.get("slot_key") == fj.get("slot_key"))
             if not (
                 same_attr
+                or same_slot
                 or (state_like_q and diff_nums and sent_jac >= 0.16)
+                or (qplan.is_update_query and has_cue and sent_jac >= 0.16)
                 or (sent_jac >= 0.28 and (has_cue or diff_nums))
             ):
                 continue
@@ -561,7 +565,11 @@ def unified_recall(
     """Execute Raw-First unified recall directly over the 6-table RawFirstStore."""
     t_start = time.perf_counter()
     cfg = config or RecallConfig()
-    qplan = plan or build_query_plan(query, reference_time=reference_time, config=cfg)
+    if plan is not None:
+        qplan = plan
+    else:
+        qplan = build_query_plan(query, reference_time=reference_time, config=cfg)
+        qplan = plan_with_llm_if_needed(qplan, getattr(engine, "llm", None), reference_time=reference_time)
     scope = (user_id, agent_id, session_id)
     effective_top_k = top_k if top_k is not None else (35 if packing_mode == "token_budget" or mode == "reconstructive" else 10)
     effective_packing = packing_mode or ("token_budget" if top_k is None else "top_k")
@@ -723,12 +731,13 @@ def unified_recall(
         superseded_ids = supersede.superseded_fact_ids(user_id=user_id, agent_id=agent_id)
         superseding_ids = supersede.superseding_fact_ids(user_id=user_id, agent_id=agent_id)
 
-    # 2. First-Class Parallel `raw_turns` Hybrid RRF Channel (BM25 + Dense Cosine RRF)
+    # 2. First-Class Parallel `raw_turns` Hybrid RRF Channel (BM25 + Dense Cosine RRF + optional LLM Planner sub-queries)
     episode_fallback_turns: list[dict] = []
     if cfg.enable_episode_fts and not qplan.identifiers and not qplan.versions:
+        embedder_obj = getattr(engine.store, "embedder", None)
         ep_hits = episodes.search_hybrid_rrf(
             query,
-            embedder=getattr(engine.store, "embedder", None),
+            embedder=embedder_obj,
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
@@ -739,6 +748,41 @@ def unified_recall(
             top_n=50,
             rrf_k=60,
         )
+        # Fuse optional LLM Planner sub-queries / expanded terms via RRF when present
+        extra_queries = list(qplan.sub_queries)
+        if qplan.expanded_terms and len(extra_queries) < 3:
+            extra_queries.append(f"{query} {' '.join(qplan.expanded_terms)}")
+        if extra_queries:
+            fused_ep_scores: dict[int, float] = {}
+            fused_ep_rows: dict[int, dict] = {}
+            for rk, h in enumerate(ep_hits, start=1):
+                tid = int(h["turn_id"])
+                fused_ep_scores[tid] = float(h.get("turn_rrf_score") or 0.0) + 1.0 / (60.0 + rk)
+                fused_ep_rows[tid] = h
+            for sub_q in extra_queries[:3]:
+                sub_hits = episodes.search_hybrid_rrf(
+                    sub_q,
+                    embedder=embedder_obj,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    reference_time=reference_time,
+                    include_superseded=not qplan.exclude_superseded,
+                    as_of=eff_as_of,
+                    preference_query=bool(qplan.parsed.get("preference_query")),
+                    top_n=30,
+                    rrf_k=60,
+                )
+                for rk, h in enumerate(sub_hits, start=1):
+                    tid = int(h["turn_id"])
+                    fused_ep_scores[tid] = fused_ep_scores.get(tid, 0.0) + 0.65 / (60.0 + rk)
+                    if tid not in fused_ep_rows:
+                        fused_ep_rows[tid] = h
+            ep_hits = []
+            for tid, sc in sorted(fused_ep_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:50]:
+                row = dict(fused_ep_rows[tid])
+                row["turn_rrf_score"] = sc
+                ep_hits.append(row)
         if filters is not None and ep_hits:
             filtered_ep: list[dict] = []
             for h in ep_hits:
