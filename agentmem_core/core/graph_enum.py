@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 
+from agentmem_core.assembler import compact_evidence as _compact_evidence
 from agentmem_core.core.text import expand_category_stems, light_stem, stem_terms
-from agentmem_core.engine import _compact_evidence
 from agentmem_core.textutil import normalize_entity, strip_step_tags
 
 _MULTI_ENTITY_SPLIT = re.compile(
@@ -91,17 +91,15 @@ def enumerate_entity_graph_candidates(
             if tid not in existing_tids and f"turn:{tid}" not in seen_fids:
                 raw_turn_hits[tid] = row
 
-        entity_keys = [f"entity:{f.casefold()}" for f in facets] + [f"实体:{f}" for f in facets] + [f"人物:{f}" for f in facets]
         if engine.store.has_structured_facts(user_id=user_id, agent_id=agent_id):
-            inv_hits = engine.store.search_entity_inverted(
-                entity_keys,
+            inv_hits = engine.store.search_rule_identifiers(
+                ent_norms,
                 user_id=user_id,
                 agent_id=agent_id,
                 session_id=session_id,
                 include_superseded=not exclude_superseded,
-                include_cold=include_cold,
+                ident_types=("entity_key",),
                 top_n=30,
-                ids_only=True,
             )
             for h in inv_hits:
                 fid = h["id"]
@@ -121,15 +119,13 @@ def enumerate_entity_graph_candidates(
         for facet in facets:
             sub_q = f"{facet} {pred_tail}".strip()
             if has_struct:
-                bm_hits = engine.store.search_lexical(
+                bm_hits = engine.store.search_rules_fts(
                     sub_q,
                     user_id=user_id,
                     agent_id=agent_id,
                     session_id=session_id,
                     include_superseded=not exclude_superseded,
-                    include_cold=include_cold,
                     top_n=10,
-                    ids_only=True,
                 )
                 for h in bm_hits:
                     fid = h["id"]

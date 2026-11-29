@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agentmem_core.store import Store
 from agentmem_core.textutil import estimate_tokens
-from agentmem_core.timeline import TimelineBook
 
 
 def test_legacy_database_migrates_idempotently(tmp_path):
@@ -24,20 +23,6 @@ def test_legacy_database_migrates_idempotently(tmp_path):
         assert tuple(store.conn.execute("SELECT user_id, role, event_ts FROM raw_turns").fetchone()) == ("default", "user", 10)
         assert not store.conn.execute("SELECT name FROM sqlite_master WHERE name IN ('ingest','line_zkeys')").fetchall()
         store.close()
-
-
-def test_timeline_bounds_and_topic_shifts():
-    book = TimelineBook(delta_t=60)
-    for second in range(50):
-        book.record(2, {"topic": "same"}, second)
-    assert [node["event_count"] for node in book.layer2] == [20, 20, 10]
-    book.record(2, {"topic": "different"}, 51)
-    book.record(2, {"topic": "different", "origin_shifted": True}, 52)
-    assert len(book.layer2) == 5
-    duration = TimelineBook(delta_t=60, max_node_duration=5)
-    for second in (0, 5, 6):
-        duration.record(1, {}, second)
-    assert [node["t_start"] for node in duration.layer1] == [0, 6]
 
 
 def test_two_connections_archive_atomic_consecutive_revisions(tmp_path):

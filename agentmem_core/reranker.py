@@ -10,7 +10,7 @@ from collections import Counter
 from math import isfinite, log
 from typing import Protocol
 
-from agentmem_core.distance import unit_interval
+from agentmem_core.lifecycle import unit_interval
 from agentmem_core.linguistics import stem
 from agentmem_core.temporal import competition_terms
 from agentmem_core.textutil import tokenize_for_fts

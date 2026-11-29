@@ -1,6 +1,7 @@
 """UnifiedMemoryEngine: universal single core driven by declarative MemoryProfile & ScopeChain."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -19,8 +20,11 @@ from agentmem_core.core.recall import unified_recall
 from agentmem_core.core.scopes import ScopeChain, resolve_write_scope
 from agentmem_core.core.signals import AgentEvent, SignalExtractor
 from agentmem_core.core.supersede import SlotSupersedeTracker
-from agentmem_core.engine import CognitiveMemoryEngine
+from agentmem_core.foresight import interval
+from agentmem_core.llm import MockLLMClient
+from agentmem_core.reranker import CalibratedLocalReranker
 from agentmem_core.storage.base import RecallFilter
+from agentmem_core.storage.raw_first import open_raw_first_store
 from agentmem_core.views.profile import ProfileView
 from agentmem_core.views.vfs import VFSView
 
@@ -178,16 +182,15 @@ class ProfileBinding:
 
 
 class UnifiedMemoryEngine:
-    """Universal single-core memory engine parameterized by declarative MemoryProfile & ScopeChain.
+    """Universal single-core Raw-First memory engine parameterized by declarative MemoryProfile & ScopeChain.
 
-    Architecture:
-      - **L0 Episode Log** (``EpisodeLog``): ``.jsonl.gz`` cold chunks (0 L0 vectors) + SQLite/PG ``raw_turns_fts`` fallback.
-      - **Unified Fact Layer** (``UnifiedFactLedger`` over SQLite+LanceDB or PostgreSQL):
-        single ``facts`` ledger with bi-temporal fields, mandatory evidence, hierarchical ``scope_key``,
-        code-anchor staleness state, ``kind ∈ {world, experience, preference, belief, rule}``,
-        slot-level supersede, optimistic lock versions, and rollback snapshots.
-      - **Declarative Profiles** (``MemoryProfile``): loaded from YAML/JSON with zero profile branching in core.
-      - **Derived Views**: ``self.vfs`` (``VFSView``) and ``self.profile_view`` / ``self.profile`` (``ProfileView``).
+    Architecture (EXACTLY 6 core tables via ``RawFirstStore``):
+      1. ``raw_turns``         — verbatim conversational log + lightweight slot supersede & metadata
+      2. ``memory_rules``      — high-signal procedural rules, distilled beliefs & inline rollback snapshots
+      3. ``memory_fts``        — single unified FTS5 lexical index covering ``raw_turns`` and ``memory_rules``
+      4. ``memory_vectors``    — single unified vector index covering ``raw_turns`` and ``memory_rules``
+      5. ``exact_identifiers`` — deterministic exact code symbols, 8-type versions & entity keys
+      6. ``fact_code_anchors`` — C1 fact-to-code anchors for drift/staleness detection
     """
 
     def __init__(
@@ -211,16 +214,13 @@ class UnifiedMemoryEngine:
         self.calculator = calculator if calculator is not None else (
             deterministic_calculate if self.config.enable_deterministic_calc else None
         )
-        self._engine = CognitiveMemoryEngine(
-            db_path=str(db_path),
-            db_url=db_url,
-            llm=llm,
-            vector=vector,
-            reranker=reranker,
-            clock=clock,
-            **engine_kwargs,
-        )
-        self.store = self._engine.store
+        self.store = open_raw_first_store(db_url or db_path, embedder=vector)
+        self.llm = llm if llm is not None else MockLLMClient()
+        self.reranker = reranker if reranker is not None else CalibratedLocalReranker()
+        self._clock = clock or time.time
+        self._now = self._clock
+        self.enable_casual_bypass = bool(engine_kwargs.get("enable_casual_bypass", True))
+        self._engine = self
         self.episodes = EpisodeLog(
             self.store,
             db_url=db_url or db_path,
@@ -230,11 +230,14 @@ class UnifiedMemoryEngine:
         self.ledger = UnifiedFactLedger(self.store)
         self.anchors = CodeAnchorManager(self.store, self.ledger)
         self.supersede = SlotSupersedeTracker(self.store)
-        self.vfs = VFSView(self._engine, self.ledger)
+        self.vfs = VFSView(self, self.ledger)
         self.profile = ProfileView(self.store, self.ledger)
         self.profile_view = self.profile
         self.signals = SignalExtractor(self)
         self.ambient_planner = AmbientPlanner(self)
+
+    def health_check(self) -> dict[str, Any]:
+        return self.store.health_check()
 
     def close(self) -> None:
         try:
@@ -813,11 +816,57 @@ class UnifiedMemoryEngine:
             )
             return {**res, "llm_calls": guard.calls, "llm_budget": spec.max_question_llm_calls}
 
+    def remember(
+        self,
+        content: str,
+        *,
+        memory_type: str = "fact",
+        epistemic_scope: str | None = None,
+        source_turn_ids: list[int] | tuple[int, ...] = (),
+        trigger: str = "",
+        is_constraint: bool = False,
+        confidence: float = 1.0,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str = "default",
+        scope_key: str | None = None,
+        timestamp: float | None = None,
+        valid_from: float | str | None = None,
+        expires_at: float | str | None = None,
+        ttl_seconds: float | None = None,
+        **_ignored,
+    ) -> str:
+        """Direct structured-entry write onto ``memory_rules`` (used by /v1/retain & tool shims)."""
+        now = self._now() if timestamp is None else float(timestamp)
+        vf, exp = interval(content, now, ttl_seconds=ttl_seconds, expires_at=expires_at, valid_from=valid_from)
+        eff_ep = epistemic_scope or ("procedural" if memory_type == "procedural" else "world")
+        kind = "rule" if memory_type == "procedural" else ("belief" if eff_ep == "opinion" else "experience" if eff_ep == "experience" else "world")
+        with self.store.transaction():
+            row = self.store.insert_rule(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                kind=kind,
+                memory_type=memory_type,
+                epistemic_scope=eff_ep,
+                scope_key=scope_key or (f"user:{user_id}" if user_id else "global"),
+                plain=content.strip(),
+                index_summary=content.strip()[:50],
+                trigger_text=trigger.strip(),
+                confidence=float(confidence),
+                source_turn_ids=list(source_turn_ids),
+                timestamp=now,
+                valid_from=vf,
+                expires_at=exp,
+                is_constraint=is_constraint,
+            )
+        return row["id"]
+
     # ---- Maintenance & Lifecycle ----
 
     def consolidate(self, *, user_id: str = "default", agent_id: str = "default", min_new_facts: int = 8, force: bool = False, timestamp: float | None = None) -> dict:
         return run_consolidation(
-            self._engine,
+            self,
             self.episodes,
             self.ledger,
             user_id=user_id,
@@ -826,6 +875,11 @@ class UnifiedMemoryEngine:
             force=force,
             timestamp=timestamp,
         )
+
+    def maintain(self, *, user_id: str = "default", agent_id: str = "default", min_new_facts: int = 8, force: bool = False, archive: bool = True, timestamp: float | None = None) -> dict:
+        cons = self.consolidate(user_id=user_id, agent_id=agent_id, min_new_facts=min_new_facts, force=force, timestamp=timestamp)
+        archived = self.archive_cold(user_id=user_id, agent_id=agent_id) if archive else {"archived_turns": 0}
+        return {"consolidation": cons, "archived": archived}
 
     def archive_cold(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None, before_ts: float | None = None) -> dict:
         """Explicitly export raw turns to the ``.jsonl.gz`` cold archive (off the hot write path)."""
@@ -840,43 +894,70 @@ class UnifiedMemoryEngine:
         return rebuild_from_episodes(self, user_id=user_id, agent_id=agent_id, session_id=session_id)
 
     def forget(self, target=None, *, query: str | None = None, hard: bool = False, user_id: str = "default", agent_id: str = "default") -> bool:
-        removed_raw = False
-        if isinstance(target, str) and target.startswith("turn:") and target.split(":", 1)[1].isdigit():
-            tid = int(target.split(":", 1)[1])
-            with self.store.transaction():
+        removed = False
+        with self.store.transaction():
+            if isinstance(target, str) and target.startswith("turn:") and target.split(":", 1)[1].isdigit():
+                tid = int(target.split(":", 1)[1])
                 if hard:
                     cur = self.store.conn.execute(
                         "DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?",
                         (tid, user_id, agent_id),
                     )
-                    self.store.conn.execute("DELETE FROM raw_turns_fts WHERE rowid=?", (tid,))
                 else:
                     cur = self.store.conn.execute(
                         "UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=? AND status!='deleted'",
                         (tid, user_id, agent_id),
                     )
-                self.store.conn.execute("DELETE FROM turn_vectors WHERE turn_id=?", (tid,))
+                self.store.delete_fts(target)
+                self.store.delete_vector(target)
                 self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
-                removed_raw = cur.rowcount > 0
-            if removed_raw:
-                self.episodes.invalidate_vector_cache()
-                return True
-        if query:
-            hits = self.episodes.search_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
-            if hits:
-                tids = [int(h["turn_id"]) for h in hits]
-                with self.store.transaction():
-                    for tid in tids:
-                        if hard:
-                            self.store.conn.execute("DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
-                            self.store.conn.execute("DELETE FROM raw_turns_fts WHERE rowid=?", (tid,))
-                        else:
-                            self.store.conn.execute("UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
-                        self.store.conn.execute("DELETE FROM turn_vectors WHERE turn_id=?", (tid,))
-                        self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (f"turn:{tid}",))
-                self.episodes.invalidate_vector_cache()
-                removed_raw = True
-        return self._engine.forget(target, query=query, hard=hard, user_id=user_id, agent_id=agent_id) or removed_raw
+                self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (target,))
+                removed = cur.rowcount > 0
+            elif isinstance(target, str) and target:
+                if hard:
+                    cur = self.store.conn.execute(
+                        "DELETE FROM memory_rules WHERE id=? AND user_id=? AND agent_id=?",
+                        (target, user_id, agent_id),
+                    )
+                else:
+                    cur = self.store.conn.execute(
+                        "UPDATE memory_rules SET status='deleted', vfs_path=NULL, parent_path=NULL WHERE id=? AND user_id=? AND agent_id=? AND status!='deleted'",
+                        (target, user_id, agent_id),
+                    )
+                self.store.delete_fts(target)
+                self.store.delete_vector(target)
+                self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
+                self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (target,))
+                removed = cur.rowcount > 0
+
+            if query:
+                turn_hits = self.episodes.search_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
+                for h in turn_hits:
+                    tid = int(h["turn_id"])
+                    doc_id = f"turn:{tid}"
+                    if hard:
+                        self.store.conn.execute("DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
+                    else:
+                        self.store.conn.execute("UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
+                    self.store.delete_fts(doc_id)
+                    self.store.delete_vector(doc_id)
+                    self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (doc_id,))
+                    removed = True
+                rule_hits = self.store.search_rules_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
+                for r in rule_hits:
+                    rid = r["id"]
+                    if hard:
+                        self.store.conn.execute("DELETE FROM memory_rules WHERE id=? AND user_id=? AND agent_id=?", (rid, user_id, agent_id))
+                    else:
+                        self.store.conn.execute("UPDATE memory_rules SET status='deleted', vfs_path=NULL, parent_path=NULL WHERE id=? AND user_id=? AND agent_id=?", (rid, user_id, agent_id))
+                    self.store.delete_fts(rid)
+                    self.store.delete_vector(rid)
+                    self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (rid,))
+                    self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (rid,))
+                    removed = True
+        if removed:
+            self.episodes.invalidate_vector_cache()
+        return removed
 
     def drilldown(self, turn_ids: list[int], *, window: int = 1, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> list[dict]:
         return self.store.get_turn_window(turn_ids, window, user_id, agent_id, by_id=True, session_id=session_id)

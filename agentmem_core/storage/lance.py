@@ -236,35 +236,8 @@ class LanceHybridStore(SQLiteStore):
         return fact_id
 
     def _index_turn_anchor(self, data, fact_rowid, *, offline):
-        super()._index_turn_anchor(data, fact_rowid, offline=offline)
-        row = self.conn.execute(
-            """SELECT f.id, f.user_id, f.agent_id, f.session_id, f.status, f.tier,
-                      f.memory_type, f.epistemic_scope, f.event_time_start, f.valid_from,
-                      f.expires_at, f.is_stale, a.model_name, a.dim, a.vec
-               FROM facts f JOIN fact_anchors a ON a.fact_id=f.id WHERE f.id=?""",
-            (data["id"],),
-        ).fetchone()
-        if row is not None:
-            self._stage((
-                "upsert_anchor",
-                int(row["dim"]),
-                {
-                    "fact_id": row["id"],
-                    "user_id": row["user_id"],
-                    "agent_id": row["agent_id"],
-                    "session_id": row["session_id"],
-                    "status": row["status"],
-                    "tier": row["tier"],
-                    "memory_type": row["memory_type"],
-                    "epistemic_scope": row["epistemic_scope"],
-                    "model_name": row["model_name"],
-                    "event_time_start": float(row["event_time_start"]),
-                    "valid_from": None if row["valid_from"] is None else float(row["valid_from"]),
-                    "expires_at": None if row["expires_at"] is None else float(row["expires_at"]),
-                    "is_stale": int(row["is_stale"]),
-                    "vec_bytes": row["vec"],
-                },
-            ))
+        _ = data, fact_rowid, offline
+        return
 
     def revise_slot(self, data):
         before = data.get("supersedes_id")
@@ -561,37 +534,6 @@ class LanceHybridStore(SQLiteStore):
             if len(rows) >= self.ann_threshold:
                 self._build_table_indexes(name, table, include_fts=self.enable_lance_fts)
 
-        anchor_rows_by_dim: dict[int, list[dict]] = {}
-        for row in self.conn.execute(
-            """SELECT f.id, f.user_id, f.agent_id, f.session_id, f.status, f.tier,
-                      f.memory_type, f.epistemic_scope, f.event_time_start, f.valid_from,
-                      f.expires_at, f.is_stale, a.model_name, a.dim, a.vec
-               FROM facts f JOIN fact_anchors a ON a.fact_id=f.id"""
-        ):
-            anchor_rows_by_dim.setdefault(int(row["dim"]), []).append({
-                "fact_id": row["id"],
-                "user_id": row["user_id"],
-                "agent_id": row["agent_id"],
-                "session_id": row["session_id"],
-                "status": row["status"],
-                "tier": row["tier"],
-                "memory_type": row["memory_type"],
-                "epistemic_scope": row["epistemic_scope"],
-                "model_name": row["model_name"],
-                "event_time_start": float(row["event_time_start"]),
-                "valid_from": None if row["valid_from"] is None else float(row["valid_from"]),
-                "expires_at": None if row["expires_at"] is None else float(row["expires_at"]),
-                "is_stale": int(row["is_stale"]),
-                "vec_bytes": row["vec"],
-            })
-        for dim, rows in anchor_rows_by_dim.items():
-            name = self._anchor_table_name(dim)
-            arrow_table = self._rows_to_arrow(rows, dim, include_fts=False)
-            table = self._lance_db.create_table(name, data=arrow_table, schema=self._anchor_schema(dim))
-            self._lance_tables[name] = table
-            if len(rows) >= self.ann_threshold:
-                self._build_table_indexes(name, table, include_fts=False)
-
         self._lance_data_version = self._pragma_data_version()
         self._has_deleted_facts = bool(self.conn.execute("SELECT 1 FROM facts WHERE status='deleted' LIMIT 1").fetchone())
 
@@ -768,45 +710,8 @@ class LanceHybridStore(SQLiteStore):
         include_cold=False,
         filters=None,
     ):
-        if self._write_depth or (self.conn.in_transaction and not self._snapshot_depth):
-            return super().search_turn_anchors(
-                query, semantic_query, user_id=user_id, agent_id=agent_id,
-                session_id=session_id, top_n=top_n, include_cold=include_cold, filters=filters,
-            )
-        self._ensure_lance_synced()
-        if not any(name.startswith("fact_anchors_") for name in self._table_names()):
-            return [], []
-        scope = (user_id, agent_id, session_id)
-        where, args = _scope_where(scope, "f.")
-        if filters is not None:
-            where, args = filters.sql(where, args)
-        eligible = f"{where} AND {self._searchable(True, include_cold, filters)}"
-        from agentmem_core.storage.sqlite import _FTS_STOP
-
-        terms = list(dict.fromkeys(word for word in tokenize_for_fts(query).split() if word not in _FTS_STOP))
-        lexical = []
-        if terms:
-            expression = " OR ".join(f'"{term}"' for term in terms[:128])
-            lexical = [
-                dict(row)
-                for row in self.conn.execute(
-                    f"""SELECT f.id,bm25(facts_anchor_fts) AS anchor_bm25_score, a.peer, a.turn_id AS context_anchor_turn_id
-                        FROM facts_anchor_fts JOIN facts f ON f.rowid=facts_anchor_fts.rowid
-                        JOIN fact_anchors a ON a.fact_id=f.id
-                        WHERE facts_anchor_fts MATCH ? AND {eligible} ORDER BY anchor_bm25_score,f.id LIMIT ?""",
-                    (expression, *args, top_n),
-                )
-            ]
-        dense = self._lance_vector_search(
-            table_name_fn=self._anchor_table_name,
-            query=semantic_query,
-            scope=scope,
-            include_superseded=True,
-            include_cold=include_cold,
-            top_n=top_n,
-            filters=filters,
-        )
-        return lexical, dense
+        _ = query, semantic_query, user_id, agent_id, session_id, top_n, include_cold, filters
+        return [], []
 
     def health_check(self):
         base = super().health_check()

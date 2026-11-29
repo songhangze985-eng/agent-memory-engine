@@ -348,31 +348,7 @@ def ingest_procedural_rule(
         verification_result=verification_result,
     )
 
-    # Guarantee source turn exists in L0 so mandatory evidence invariant is never violated
-    turns = list(source_turn_ids)
-    tids = list(source_transcript_ids)
-    if not turns:
-        raw_text = f"[rule:{norm_path}] {title}: {structured}"
-        turn_id = engine.store.append_raw_turn(
-            raw_text,
-            now,
-            event_ts=now,
-            ingest_ts=now,
-            scope=(user_id, agent_id, session_id),
-            role="system",
-            speaker="system",
-            mention_time=now,
-            scope_key=normalize_scope_key(scope_key or (f"user:{user_id}" if user_id else "global")),
-            override_key="",
-            metadata_json=json.dumps({"vfs_path": norm_path, "kind": "rule"}, ensure_ascii=False),
-            fts_source=raw_text,
-        )
-        turns = [turn_id]
-        tr_ref = f"tr_turn_{turn_id}"
-        if tr_ref not in tids:
-            tids.append(tr_ref)
-
-    # Check optimistic lock BEFORE writing fact so a lock conflict leaves the ledger untouched
+    # Check optimistic lock BEFORE writing so a lock conflict leaves the ledger untouched
     eff_scope = scope_key or (f"user:{user_id}" if user_id else "global")
     existing = ledger.get_active_by_path(norm_path, user_id=user_id, agent_id=agent_id, scope_key=eff_scope)
     if expected_version is not None:
@@ -382,47 +358,76 @@ def ingest_procedural_rule(
         if actual_version != expected_version:
             raise OptimisticLockError(norm_path, expected_version, actual_version)
 
-    # Write directly into the single unified facts table (kind='rule', memory_type='procedural')
-    fact_id = engine.remember(
-        structured,
-        memory_type="procedural",
-        source_turn_ids=turns,
-        trigger=trigger_condition.strip(),
-        is_constraint=bool(always_active or salience_tag == "taboo"),
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        timestamp=now,
-        confidence=float(confidence_score),
-    )
-
+    # Atomic single-transaction write into raw_turns (provenance) + memory_rules + memory_fts + memory_vectors + exact_identifiers
     summary = make_index_summary(title, structured, index_summary)
-    meta = ledger.attach(
-        fact_id=fact_id,
-        user_id=user_id,
-        agent_id=agent_id,
-        kind="rule",
-        scope_key=eff_scope,
-        override_key=override_key,
-        vfs_path=norm_path,
-        title=title.strip(),
-        content=structured,
-        index_summary=summary,
-        verification_status=verification_status,
-        salience_tag=salience_tag,
-        always_active=always_active,
-        source_transcript_ids=tids,
-        expected_version=expected_version,
-        batch_id=batch_id,
-        timestamp=now,
-    )
-    # Soft-supersede the previous active fact now that its snapshot has been recorded
-    if existing is not None and existing["fact_id"] != fact_id:
-        engine.store.conn.execute(
-            "UPDATE facts SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-            (now, existing["fact_id"]),
+    with engine.store.transaction():
+        turns = list(source_turn_ids)
+        tids = list(source_transcript_ids)
+        if not turns:
+            raw_text = f"[rule:{norm_path}] {title}: {structured}"
+            turn_id = engine.store.append_raw_turn(
+                raw_text,
+                now,
+                event_ts=now,
+                ingest_ts=now,
+                scope=(user_id, agent_id, session_id),
+                role="system",
+                speaker="system",
+                mention_time=now,
+                scope_key=normalize_scope_key(eff_scope),
+                override_key="",
+                metadata_json=json.dumps({"vfs_path": norm_path, "kind": "rule"}, ensure_ascii=False),
+                fts_source=raw_text,
+            )
+            turns = [turn_id]
+            tr_ref = f"tr_turn_{turn_id}"
+            if tr_ref not in tids:
+                tids.append(tr_ref)
+
+        rule_row = engine.store.insert_rule(
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            kind="rule",
+            memory_type="procedural",
+            epistemic_scope="procedural",
+            scope_key=normalize_scope_key(eff_scope),
+            override_key=normalize_override_key(override_key),
+            vfs_path=None,
+            parent_path=None,
+            title=title.strip(),
+            plain=structured,
+            index_summary=summary,
+            trigger_text=trigger_condition.strip(),
+            confidence=float(confidence_score),
+            verification_status=verification_status,
+            salience_tag=salience_tag,
+            always_active=always_active,
+            source_turn_ids=turns,
+            source_transcript_ids=tids,
+            timestamp=now,
+            is_constraint=bool(always_active or salience_tag == "taboo"),
         )
-    engine.store.commit()
+        fact_id = rule_row["id"]
+        meta = ledger.attach(
+            fact_id=fact_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            kind="rule",
+            scope_key=eff_scope,
+            override_key=override_key,
+            vfs_path=norm_path,
+            title=title.strip(),
+            content=structured,
+            index_summary=summary,
+            verification_status=verification_status,
+            salience_tag=salience_tag,
+            always_active=always_active,
+            source_transcript_ids=tids,
+            expected_version=expected_version,
+            batch_id=batch_id,
+            timestamp=now,
+        )
     return {
         "accepted": True,
         "gate": gate,

@@ -41,6 +41,8 @@ class ProfileView:
             agent_id=agent_id,
             scope_chain=scope_chain,
             include_stale=not exclude_stale,
+            exact_paths=eff_paths,
+            or_always_active=eff_always,
         )
         preload_rows = [
             r for r in all_rows

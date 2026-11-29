@@ -1,6 +1,7 @@
 """Grounded answer() & reflect() with stem-aware verification, M2 temporal/update reasoning & M3 calc hook."""
 from __future__ import annotations
 
+import json
 import re
 import time
 
@@ -9,9 +10,11 @@ from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.supersede import _parse_num, resolve_relative_occurrence
 from agentmem_core.core.text import expand_category_stems, light_stem, stem_terms
-from agentmem_core.llm import MockLLMClient
+from agentmem_core.llm import FatalLLMError, MockLLMClient, loads_json_object
+from agentmem_core.policy import plan_answer
+from agentmem_core.prompts import render_prompt
 from agentmem_core.textutil import strip_step_tags
-from agentmem_core.verification import admissible_evidence
+from agentmem_core.verification import admissible_evidence, assess_claims, fact_is_current
 
 _WORD = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]")
 _SENT_SPLIT = re.compile(r"(?<=[.!?。！？])\s+|\n+")
@@ -463,11 +466,72 @@ def unified_answer(engine, query: str, bundle: dict, *, calculator=None) -> dict
             "unanswered_facets": [row["facet"] for row in (bundle.get("lexical_facet_coverage") or {}).get("facets", ())],
         }
 
-    if not isinstance(engine.llm, MockLLMClient):
-        return engine._answer_from_context(query, bundle)
-
     rows = _collect_evidence_rows(bundle, query)
     qplan = bundle.get("query_plan")
+
+    if not isinstance(engine.llm, MockLLMClient):
+        eligible = admissible_evidence(bundle, query=query)
+        visible = {
+            key: {
+                "text": row.get("text") or row.get("plain") or "",
+                "kind": row.get("kind", "fact"),
+                "status": row.get("verification_status") or row.get("role") or "verified",
+            }
+            for key, row in eligible.items()
+        }
+        prompt = render_prompt(
+            "reason",
+            query_type=(bundle.get("parsed_query") or {}).get("query_type", "SINGLE_HOP"),
+            retrieved_top_k_memories=[],
+            matched_entities=bundle.get("matched_entities") or [],
+            temporal_intent=bundle.get("temporal_intent") or {},
+            user_question=json.dumps(query, ensure_ascii=False),
+            context_bundle=json.dumps(bundle.get("dynamic_memory") or "", ensure_ascii=False),
+            citation_index=visible,
+        )
+        if bundle.get("system_prefix"):
+            prompt = bundle["system_prefix"] + "\n\n" + prompt
+        try:
+            raw = engine.llm.complete(prompt)
+            data = loads_json_object(raw)
+            claims_raw = data.get("claims")
+            if isinstance(data.get("final_answer"), str) and isinstance(claims_raw, list):
+                scope = bundle.get("scope") or {}
+                fids = [
+                    row["id"]
+                    for key, row in eligible.items()
+                    if row.get("kind") in {"fact", "observation"} and row.get("id")
+                ]
+                if fids and hasattr(engine.store, "evidence_fact_states"):
+                    states = engine.store.evidence_fact_states(
+                        fids,
+                        scope=(scope.get("user_id", "default"), scope.get("agent_id", "default"), scope.get("session_id")),
+                    )
+                    is_tt = (bundle.get("parsed_query") or {}).get("query_type") == "TIME_TRAVEL"
+                    for ident in fids:
+                        if ident not in states or not fact_is_current(states[ident], bundle.get("validity_as_of"), is_tt):
+                            eligible.pop(f"fact:{ident}", None)
+                approved, unresolved = assess_claims(data, eligible, claim_time=bundle.get("validity_as_of"))
+                if approved:
+                    text = " ".join(c["text"] for c in approved)
+                    resp = (data["final_answer"] if not unresolved and "claims" not in data else text) or refusal
+                    return {
+                        **bundle,
+                        "response": resp,
+                        "reasoning": {
+                            "evidence_synthesis": text,
+                            "anti_intuitive_override": bool(data.get("anti_intuitive_override")),
+                            "rejected_noise_ids": list(data.get("rejected_noise_ids") or ()),
+                        },
+                        "llm_fallback": False,
+                        "claims": approved,
+                        "abstained": False,
+                        "partial": False,
+                    }
+        except FatalLLMError:
+            raise
+        except Exception:
+            pass
 
     # 1. Optional M3 deterministic calculator hook (counts & calendar math)
     if calculator is not None:
@@ -503,12 +567,48 @@ def unified_answer(engine, query: str, bundle: dict, *, calculator=None) -> dict
                 "partial": False,
             }
 
-    # 3. Preserve v1 TIME_TRAVEL / facet planner when it answers cleanly
+    # 3. Deterministic revision TIME_TRAVEL planner (ordinal/revision queries only)
     query_type = (bundle.get("parsed_query") or {}).get("query_type")
-    if query_type == "TIME_TRAVEL" or (bundle.get("lexical_facet_coverage") or {}).get("facets"):
-        v1_ans = engine._answer_from_context(query, bundle)
-        if not v1_ans.get("abstained"):
-            return v1_ans
+    temporal_intent = bundle.get("temporal_intent") or {}
+    is_revision_ask = query_type == "TIME_TRAVEL" and (
+        temporal_intent.get("rev_index") is not None
+        or (
+            temporal_intent.get("order_hint") in {"latest", "earliest"}
+            and temporal_intent.get("start_ts") is None
+            and temporal_intent.get("end_ts") is None
+        )
+    )
+    if is_revision_ask and rows:
+        matched_rows = [
+            r for r in rows
+            if stem_evidence_matches_query(
+                query,
+                strip_step_tags(r.get("plain") or r.get("text") or ""),
+                entity_anchor=bool(r.get("entity_anchor")),
+                exact_hit=bool(r.get("exact_ident_hit")),
+                speaker=r.get("speaker"),
+            )[0]
+        ] or rows
+        plan_data = plan_answer(
+            matched_rows,
+            query,
+            query_type,
+            bundle.get("matched_entities") or [],
+            temporal_intent,
+        )
+        eligible = admissible_evidence(bundle, query=query)
+        approved, _ = assess_claims(plan_data, eligible, claim_time=bundle.get("validity_as_of"))
+        if approved:
+            text = " ".join(c["text"] for c in approved)
+            return {
+                **bundle,
+                "response": text,
+                "reasoning": {"evidence_synthesis": text, "anti_intuitive_override": False, "rejected_noise_ids": []},
+                "llm_fallback": False,
+                "claims": approved,
+                "abstained": False,
+                "partial": False,
+            }
 
     # 4. Stem-aware grounded extractive answering with update dominance & strict abstention
     claims = _extract_focused_claims(query, rows, qplan=qplan)
@@ -574,30 +674,27 @@ def unified_reflect(
         return {**ans, "belief_written": False, "belief_fact_id": None}
 
     belief_text = ans["response"].strip()
-    fact_id = engine.remember(
-        belief_text,
-        memory_type="fact",
-        source_turn_ids=source_turns,
-        epistemic_scope="opinion",
-        confidence=0.80,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        timestamp=now,
-    )
-    ledger.attach(
-        fact_id=fact_id,
-        user_id=user_id,
-        agent_id=agent_id,
-        kind="belief",
-        title=f"Reflection: {query[:48]}",
-        content=belief_text,
-        verification_status="verified",
-        salience_tag="normal",
-        always_active=False,
-        timestamp=now,
-    )
-    engine.store.commit()
+    with engine.store.transaction():
+        row = engine.store.insert_rule(
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            kind="belief",
+            memory_type="fact",
+            epistemic_scope="opinion",
+            scope_key=f"user:{user_id}" if user_id else "global",
+            title=f"Reflection: {query[:48]}",
+            plain=belief_text,
+            index_summary=belief_text[:50],
+            confidence=0.80,
+            verification_status="verified",
+            salience_tag="normal",
+            always_active=False,
+            source_turn_ids=source_turns,
+            derived_from_ids=derived_facts,
+            timestamp=now,
+        )
+    fact_id = row["id"]
     return {
         **ans,
         "belief_written": True,

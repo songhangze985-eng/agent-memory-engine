@@ -1,0 +1,98 @@
+{
+  "suite": "regression_gates",
+  "status": "PASS",
+  "all_passed": true,
+  "elapsed_s": 4.57,
+  "provenance": {
+    "engine": "agentmem-core",
+    "extractor_model": "DeterministicRuleExtractor",
+    "reader_model": "MockLLMClient",
+    "llm": "MockLLMClient",
+    "judge": "exact-deterministic-gate",
+    "judge_prompt_version": "hindsight-aligned-v1",
+    "embedder": "HashedTfidfEmbedder",
+    "reranker": "CalibratedLocalReranker",
+    "top_k": 10,
+    "token_budget": 2048,
+    "split": "full",
+    "protocol": "pass/fail regression gates (non-scoring)",
+    "protocol_version": "1.0.0",
+    "protocol_sha256": "e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4",
+    "granularity": "item/turn-level",
+    "commit_hash": "4810593-dirty",
+    "seed": 42,
+    "dataset": "synthetic_regression_suites",
+    "dataset_sha256": "synthetic/in-memory",
+    "timestamp_utc": "2026-11-29T05:19:26Z"
+  },
+  "gates": [
+    {
+      "gate": "exact",
+      "status": "PASS",
+      "passed": true,
+      "cases": 120,
+      "metrics": {
+        "precision_at_1": 1.0,
+        "mrr_at_10": 1.0,
+        "symbol_confusion": 0.0,
+        "negative_empty": 1.0,
+        "procedural_top3": 1.0
+      }
+    },
+    {
+      "gate": "version",
+      "status": "PASS",
+      "passed": true,
+      "cases": 80,
+      "metrics": {
+        "precision_at_1": 1.0,
+        "grade_correct": 1.0,
+        "confusion": 0.0
+      }
+    },
+    {
+      "gate": "chrono",
+      "status": "PASS",
+      "passed": true,
+      "cases": 60,
+      "metrics": {
+        "pass_rate": 1.0
+      }
+    },
+    {
+      "gate": "stress",
+      "status": "PASS",
+      "passed": true,
+      "metrics": {
+        "stress_recall_at_10": 1.0,
+        "stress_mrr_at_10": 1.0,
+        "stress_false_empty": 0,
+        "stress_avg_tokens": 100.08,
+        "long_horizon_passed": true,
+        "long_horizon_scales": [
+          {
+            "turns": 500,
+            "passed": true,
+            "hot_compression": 0.7996,
+            "average_tokens": 273.14,
+            "cold_wake_rate": 1.0
+          },
+          {
+            "turns": 1500,
+            "passed": true,
+            "hot_compression": 0.7999,
+            "average_tokens": 275.14,
+            "cold_wake_rate": 1.0
+          },
+          {
+            "turns": 3500,
+            "passed": true,
+            "hot_compression": 0.7999,
+            "average_tokens": 275.14,
+            "cold_wake_rate": 1.0
+          }
+        ]
+      }
+    }
+  ]
+}

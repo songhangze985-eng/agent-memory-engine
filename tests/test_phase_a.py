@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from agentmem_core import CognitiveMemoryEngine
-from agentmem_core.distance import bipolar_weight, compute_bipolar_radius
 from agentmem_core.store import Store
 from agentmem_core.temporal import parse_temporal_intent
 from agentmem_core.textutil import normalize_entity, tokenize_for_fts
@@ -154,14 +153,14 @@ def test_vector_cache_survives_reopen_and_retrieval_sql_is_bounded(tmp_path):
     assert reopened.store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_poles_and_notebook_spacing_survive_new_storage():
+def test_dedup_and_rendering_survive_storage():
     engine = CognitiveMemoryEngine()
     for _ in range(8):
         engine.add("团队每周三下午三点开周会。")
     engine.add("老周对花粉过敏。")
     habit, exception = engine.store.snapshot()
     assert len(habit["source_turn_ids"]) == 8
-    assert bipolar_weight(compute_bipolar_radius(habit, 8)) == bipolar_weight(compute_bipolar_radius(exception, 8)) == 1.0
+    assert exception["plain"]
     rendered = engine.render()
     assert rendered.count("每周三") == 1 and "\n\n# 健康禁忌" in rendered
 

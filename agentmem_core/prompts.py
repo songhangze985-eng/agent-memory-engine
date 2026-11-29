@@ -9,7 +9,6 @@ from pathlib import Path
 
 _FILES = {
     "reason": "system2_reasoner.txt",
-    "layout": "notebook_layout.txt",
 }
 
 
@@ -21,10 +20,10 @@ def prompt_dir() -> Path:
         Path(sysconfig.get_path("data")) / "share" / "agentmem_core" / "prompts",
     ]
     for path in candidates:
-        if path.is_dir() and (path / _FILES["layout"]).is_file():
+        if path.is_dir() and (path / _FILES["reason"]).is_file():
             return path
     raise FileNotFoundError(
-        "prompts/ not found beside the package; expected notebook_layout.txt"
+        "prompts/ not found beside the package; expected system2_reasoner.txt"
     )
 
 
@@ -34,9 +33,6 @@ def load_prompt(name: str) -> str:
 
 def render_prompt(name: str, **kwargs) -> str:
     text = load_prompt(name)
-    if name == "layout":
-        kwargs = {"role": "user", "categories": [], "timestamp": 0, "current_date_iso": "1970-01-01",
-                  "recent_turns": [], "batch_turns": [], **kwargs}
     if name == "reason":
         kwargs = {"matched_entities": [], "temporal_intent": {}, "context_bundle": "", "citation_index": {}, **kwargs}
     values = {}

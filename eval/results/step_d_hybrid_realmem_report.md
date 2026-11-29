@@ -16,11 +16,11 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `fact + rule + code-anchor + scope-chain` |
-| `commit_hash` | `7c9d4ae-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `dataset` | `realmem_hybrid_project_suite(checks=8)` |
 | `dataset_sha256` | `synthetic/in-memory` |
-| `timestamp_utc` | `2026-11-29T04:39:32Z` |
+| `timestamp_utc` | `2026-11-29T05:18:53Z` |
 
 - **Gate Status**: `PASS` (`8/8` checks passed)
 

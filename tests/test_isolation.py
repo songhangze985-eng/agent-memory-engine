@@ -40,9 +40,7 @@ def _snapshot(engine: CognitiveMemoryEngine):
     return {
         "lines": lines,
         "keys": sorted(engine.store.z_index()),
-        "layer2": json.dumps(engine.timeline.layer2, ensure_ascii=False),
         "pending": len(engine.pending),
-        "layer1": json.dumps(engine.timeline.layer1, ensure_ascii=False),
         "control": (engine.origin, engine.radius),
     }
 
@@ -57,7 +55,6 @@ def test_reasoner_output_cannot_write_or_move_the_circle():
     assert after["lines"] == before["lines"]
     assert after["keys"] == before["keys"]
     assert "人物:黑客" not in after["keys"]
-    assert after["layer2"] == before["layer2"]
     assert after["pending"] == before["pending"]
     assert after == before
     assert engine.radius != 0.01

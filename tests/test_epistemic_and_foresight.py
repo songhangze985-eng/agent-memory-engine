@@ -35,7 +35,7 @@ def test_temporary_override_expires_without_superseding_and_can_be_recalled():
     assert engine.store.get_line(fact)["status"] == "active"
     during = engine.retrieve("喝咖啡有什么限制？", timestamp=start+3*day, read_only=True)
     winner = during["ranked"][0]
-    assert (winner["id"], winner["r_m"], winner["bipolar_weight"]) == (temporary, 1, 1)
+    assert winner["id"] == temporary and winner["temporary_priority"] is True
     assert "临时生效至" in winner["state_tag"]
     after = engine.retrieve("喝咖啡有什么限制？", timestamp=start+10*day, read_only=True)
     assert after["ranked"][0]["id"] == fact and temporary not in {row["id"] for row in after["ranked"]}

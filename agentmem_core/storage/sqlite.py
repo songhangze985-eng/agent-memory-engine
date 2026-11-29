@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 
-from agentmem_core.anchors import turn_context
 from agentmem_core.chrono import resolve_temporal_spans
 from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.lifecycle import DAY, PROTECTED, content_hash, explicit_preference, is_constraint, is_taboo
@@ -93,19 +92,7 @@ CREATE TABLE IF NOT EXISTS observations (
   created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_obs_scope_status ON observations(user_id,agent_id,status);
-CREATE VIRTUAL TABLE IF NOT EXISTS facts_cold_fts USING fts5(fact_id UNINDEXED,user_id UNINDEXED,agent_id UNINDEXED,
-  fts_tokens, tokenize="{fts_tokenizer}");
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_turns_fts USING fts5(fts_tokens, tokenize="{fts_tokenizer}");
-CREATE TABLE IF NOT EXISTS fact_anchors (
-  fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
-  turn_id INTEGER NOT NULL REFERENCES raw_turns(turn_id),
-  content TEXT NOT NULL, model_name TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL,
-  peer INTEGER NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS facts_anchor_fts USING fts5(fts_tokens, tokenize="{fts_tokenizer}");
-CREATE TRIGGER IF NOT EXISTS remove_anchor_fts AFTER DELETE ON facts BEGIN
-  DELETE FROM facts_anchor_fts WHERE rowid=old.rowid;
-END;
 CREATE TABLE IF NOT EXISTS exact_identifiers (
   memory_id TEXT NOT NULL, ident TEXT NOT NULL,
   ident_norm TEXT NOT NULL, ident_type TEXT NOT NULL, UNIQUE(memory_id,ident_norm)
@@ -114,9 +101,6 @@ CREATE INDEX IF NOT EXISTS idx_exact_ident_norm ON exact_identifiers(ident_norm)
 CREATE INDEX IF NOT EXISTS idx_exact_ident_mem ON exact_identifiers(memory_id);
 CREATE TRIGGER IF NOT EXISTS remove_exact_ident_on_fact_delete AFTER DELETE ON facts BEGIN
   DELETE FROM exact_identifiers WHERE memory_id=old.id;
-END;
-CREATE TRIGGER IF NOT EXISTS remove_cold_fact_fts AFTER DELETE ON facts BEGIN
-  DELETE FROM facts_cold_fts WHERE rowid=old.rowid;
 END;
 CREATE TABLE IF NOT EXISTS core_profiles (
   user_id TEXT NOT NULL, agent_id TEXT NOT NULL, profile_text TEXT NOT NULL,
@@ -130,11 +114,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   UNIQUE(user_id,agent_id,tool_call_id)
 );
 CREATE INDEX IF NOT EXISTS idx_tool_call_cursor ON tool_calls(user_id,agent_id,seq);
-CREATE TABLE IF NOT EXISTS timeline (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, layer INTEGER NOT NULL, position INTEGER NOT NULL,
-  t_start REAL NOT NULL, t_end REAL NOT NULL, payload TEXT NOT NULL,
-  user_id TEXT NOT NULL DEFAULT 'default', agent_id TEXT NOT NULL DEFAULT 'default', session_id TEXT NOT NULL DEFAULT 'default'
-);
 """.format(fts_tokenizer=FTS_TOKENIZER)
 
 
@@ -672,50 +651,13 @@ class SQLiteStore(Chronicle, WorkspaceStore):
 
     def _index_turn_anchor(self, data, fact_rowid, *, offline):
         source_ids = json.loads(data["source_turn_ids"])
-        if not source_ids:
-            return
-        turn_id = max(source_ids)
-        scope = (data["user_id"], data["agent_id"], data["session_id"])
-        rows = self.conn.execute(
-            "SELECT turn_id,role,text,ingest_ts FROM raw_turns WHERE turn_id IN (?,?) "
-            "AND user_id=? AND agent_id=? AND session_id=? "
-            "AND (turn_id=? OR extraction_state!='buffered') ORDER BY turn_id",
-            (turn_id - 1, turn_id, *scope, turn_id)).fetchall()
-        if len(rows) != 2:
-            return
-        previous, current = rows
-        context = turn_context(current, previous)
-        if not context:
-            return
-        indexed = f"{strip_step_tags(data['plain'])}\n{context}"
-        model, dim, vector = self._encoded(indexed, offline=offline)
-        self.conn.execute("INSERT INTO fact_anchors VALUES(?,?,?,?,?,?,?)",
-                          (data["id"], previous["turn_id"], context, model, dim, vector, int(current["role"] == previous["role"])))
-        self.conn.execute("INSERT INTO facts_anchor_fts(rowid,fts_tokens) VALUES(?,?)",
-                          (fact_rowid, tokenize_for_fts(indexed)))
+        _ = fact_rowid, data, source_ids, offline
+        return
 
     def search_turn_anchors(self, query, semantic_query, *, user_id="default", agent_id="default", session_id=None,
                             top_n=35, include_cold=False, filters=None):
-        scope = (user_id, agent_id, session_id)
-        where, args = _scope_where(scope, "f.")
-        if filters is not None:
-            where, args = filters.sql(where, args)
-        eligible = f"{where} AND {self._searchable(True, include_cold, filters)}"
-        vectors = self.conn.execute(f"""SELECT a.* FROM facts f JOIN fact_anchors a ON a.fact_id=f.id
-                                    WHERE {eligible}""", args).fetchall()
-        if not vectors:
-            return [], []
-        terms = list(dict.fromkeys(word for word in tokenize_for_fts(query).split() if word not in _FTS_STOP))
-        lexical = []
-        if terms:
-            expression = " OR ".join(f'"{term}"' for term in terms[:128])
-            lexical = [dict(row) for row in self.conn.execute(f"""SELECT f.id,bm25(facts_anchor_fts) AS anchor_bm25_score, a.peer, a.turn_id AS context_anchor_turn_id
-                       FROM facts_anchor_fts JOIN facts f ON f.rowid=facts_anchor_fts.rowid
-                       JOIN fact_anchors a ON a.fact_id=f.id
-                       WHERE facts_anchor_fts MATCH ? AND {eligible} ORDER BY anchor_bm25_score,f.id LIMIT ?""",
-                       (expression, *args, top_n))]
-        dense = self._rank_vectors(vectors, semantic_query, top_n)
-        return lexical, dense
+        _ = query, semantic_query, user_id, agent_id, session_id, top_n, include_cold, filters
+        return [], []
 
     def index_identifiers(self, fact_id, text):
         self.conn.executemany("INSERT OR IGNORE INTO exact_identifiers VALUES(?,?,?,?)",
@@ -1176,12 +1118,10 @@ class SQLiteStore(Chronicle, WorkspaceStore):
         if filters is not None:
             where, args = filters.sql(where, args)
         expression = " OR ".join(f'"{term}"' for term in terms[:128])
-        hits = []
-        for table in ("facts_fts", "facts_cold_fts") if include_cold else ("facts_fts",):
-            hits.extend(self.conn.execute(f"""SELECT f.id,bm25({table}) AS bm25_score FROM {table} JOIN facts f ON f.rowid={table}.rowid
-                 WHERE {table} MATCH ? AND {where} AND {self._searchable(include_superseded, include_cold, filters)} ORDER BY bm25_score,f.id LIMIT ?""",
-                                          (expression, *args, top_n)))
-        return self._search_results(sorted(hits, key=lambda hit: (hit["bm25_score"], hit["id"]))[:top_n], scope, ids_only)
+        hits = self.conn.execute(f"""SELECT f.id,bm25(facts_fts) AS bm25_score FROM facts_fts JOIN facts f ON f.rowid=facts_fts.rowid
+             WHERE facts_fts MATCH ? AND {where} AND {self._searchable(include_superseded, include_cold, filters)} ORDER BY bm25_score,f.id LIMIT ?""",
+                                 (expression, *args, top_n)).fetchall()
+        return self._search_results(hits[:top_n], scope, ids_only)
 
     def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None,
                              include_superseded=False, top_n=40):
@@ -1447,10 +1387,6 @@ class SQLiteStore(Chronicle, WorkspaceStore):
                 (status='active' AND coalesce(last_accessed_at,ingest_time)<? AND hit_count=0)))) RETURNING id,rowid""",
                                      (*scope[:2], now, now - superseded_days * DAY, now - inactive_days * DAY)).fetchall()
             if rows:
-                ids = _dump([row["rowid"] for row in rows])
-                self.conn.execute(f"INSERT INTO facts_cold_fts(rowid,fact_id,user_id,agent_id,fts_tokens) "
-                                  f"SELECT rowid,fact_id,user_id,agent_id,fts_tokens FROM facts_fts WHERE rowid IN ({_IDS})", (ids,))
-                self.conn.execute(f"DELETE FROM facts_fts WHERE rowid IN ({_IDS})", (ids,))
                 self.conn.execute(f"UPDATE fact_entities SET tier='cold' WHERE fact_id IN ({_IDS})",
                                   (_dump([row["id"] for row in rows]),))
             self.set_meta(key, _dump({"as_of": now, "half_life_days": half_life_days}))
@@ -1484,25 +1420,12 @@ class SQLiteStore(Chronicle, WorkspaceStore):
                 for block in self.blocks_for_prompt(scope=scope)]
 
     def save_timeline_node(self, layer, position, node, *, scope=DEFAULT_SCOPE, event_time=None):
-        where, args = _scope_where(scope)
-        payload = _dump({key: value for key, value in node.items() if key not in {"t_start", "t_end"}})
-        updated = self.conn.execute(f"UPDATE timeline SET t_end=?,payload=? WHERE {where} AND layer=? AND position=?",
-                                    (node["t_end"], payload, *args, layer, position))
-        if not updated.rowcount:
-            self.conn.execute("INSERT INTO timeline(layer,position,t_start,t_end,payload,user_id,agent_id,session_id) VALUES(?,?,?,?,?,?,?,?)",
-                              (layer, position, node["t_start"], node["t_end"], payload, *scope))
+        _ = layer, position, node, scope, event_time
 
     def load_timeline(self, layer, *, scope=DEFAULT_SCOPE):
-        where, args = _scope_where(scope)
-        rows = self.conn.execute(f"SELECT * FROM timeline WHERE {where} AND layer=? ORDER BY position,id", (*args, layer))
-        return [self._timeline_node(row) for row in rows]
+        _ = layer, scope
+        return []
 
     def last_timeline_node(self, layer, *, scope=DEFAULT_SCOPE):
-        where, args = _scope_where(scope)
-        row = self.conn.execute(f"SELECT * FROM timeline WHERE {where} AND layer=? ORDER BY position DESC,id DESC LIMIT 1",
-                                (*args, layer)).fetchone()
-        return (row["position"], self._timeline_node(row)) if row else (-1, None)
-
-    @staticmethod
-    def _timeline_node(row):
-        return {"t_start": row["t_start"], "t_end": row["t_end"], **json.loads(row["payload"])}
+        _ = layer, scope
+        return -1, None

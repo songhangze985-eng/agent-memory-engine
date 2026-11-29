@@ -1,6 +1,7 @@
 """Optional FastAPI transport for Retain, Recall and Reflect."""
 from __future__ import annotations
 
+import json
 import os
 from contextlib import asynccontextmanager
 from secrets import compare_digest
@@ -361,15 +362,41 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
         start, end = _timestamp(body.time_start), _timestamp(body.time_end)
         if start is not None and end is not None and start >= end:
             raise ValueError("time_start must precede time_end")
-        filters = RecallFilter(time_start=start, time_end=end, session_provenance=body.session_id is not None)
+        filters = RecallFilter(
+            scopes=tuple(body.scopes) if body.scopes else None,
+            time_start=start,
+            time_end=end,
+            session_provenance=body.session_id is not None,
+        )
         args = body.model_dump(exclude={"assemble", "time_start", "time_end", "task_id", "include_short_term"})
         if not {"token_budget", "packing_mode", "reference_time"} & body.model_fields_set:
             args["packing_mode"] = "top_k"
         with lock:
-            service = app.state.engine
-            result = (service.build_context(**args, filters=filters, task_id=body.task_id,
-                                            include_short_term=body.include_short_term) if body.assemble else
-                      service.recall(**args, filters=filters, read_only=True))
+            if app.state.unified is not None:
+                ref_ts = _timestamp(body.reference_time) if body.reference_time is not None else body.timestamp
+                u_args = {
+                    "query": body.query,
+                    "user_id": body.user_id,
+                    "agent_id": body.agent_id,
+                    "session_id": body.session_id,
+                    "mode": body.mode,
+                    "include_cold": body.include_cold,
+                    "top_k": body.top_k,
+                    "reference_time": ref_ts,
+                    "packing_mode": args.get("packing_mode"),
+                    "token_budget": body.token_budget,
+                    "filters": filters,
+                }
+                result = (
+                    app.state.unified.build_context(**u_args)
+                    if body.assemble
+                    else app.state.unified.recall(**u_args)
+                )
+            else:
+                service = app.state.engine
+                result = (service.build_context(**args, filters=filters, task_id=body.task_id,
+                                                include_short_term=body.include_short_term) if body.assemble else
+                          service.recall(**args, filters=filters, read_only=True))
         response.headers["X-Retrieval-Ms"] = f"{result['retrieval_ms']:.3f}"
         return result
 
@@ -377,11 +404,31 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     @app.post("/v1/reflect")
     def reflect(body: ReasonRequest):
         with lock:
+            if app.state.unified is not None:
+                ref_ts = _timestamp(body.reference_time) if body.reference_time is not None else body.timestamp
+                return app.state.unified.reflect(
+                    body.query,
+                    user_id=body.user_id,
+                    agent_id=body.agent_id,
+                    session_id=body.session_id or "default",
+                    reference_time=ref_ts,
+                    token_budget=body.token_budget,
+                )
             return app.state.engine.reflect(**body.model_dump())
 
     @app.post("/v1/answer")
     def answer(body: ReasonRequest):
         with lock:
+            if app.state.unified is not None:
+                ref_ts = _timestamp(body.reference_time) if body.reference_time is not None else body.timestamp
+                return app.state.unified.answer(
+                    body.query,
+                    user_id=body.user_id,
+                    agent_id=body.agent_id,
+                    session_id=body.session_id,
+                    reference_time=ref_ts,
+                    token_budget=body.token_budget,
+                )
             return app.state.engine.answer(**body.model_dump())
 
     @app.post("/v1/consolidate")
@@ -457,6 +504,10 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     @app.get("/v1/tools/schema")
     def schema():
         with lock:
+            if app.state.unified is not None:
+                from agentmem_core.tools import MemoryTools
+
+                return list(MemoryTools(app.state.unified, "default", "default", None))
             return app.state.engine.as_tools()
 
     @app.post("/v1/tools/dispatch")

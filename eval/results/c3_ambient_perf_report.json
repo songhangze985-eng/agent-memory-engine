@@ -15,25 +15,25 @@
     "protocol_version": "1.0.0",
     "protocol_sha256": "e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4",
     "granularity": "fact + code-anchor",
-    "commit_hash": "7c9d4ae-dirty",
+    "commit_hash": "4810593-dirty",
     "seed": 42,
     "dataset": "synthetic_ambient_corpus(facts=1000, queries=240)",
     "dataset_sha256": "synthetic/in-memory",
-    "timestamp_utc": "2026-11-29T04:39:31Z"
+    "timestamp_utc": "2026-11-29T05:18:53Z"
   },
   "corpus": {
     "num_facts": 1000,
     "num_queries": 240,
-    "ingest_sec": 1.273,
+    "ingest_sec": 0.794,
     "stale_marked": 10
   },
   "metrics": {
     "llm_calls_total": 0,
-    "avg_ms": 4.28,
-    "p50_ms": 3.627,
-    "p95_ms": 8.257,
-    "p99_ms": 9.62,
-    "avg_tokens": 180.9,
+    "avg_ms": 2.696,
+    "p50_ms": 2.329,
+    "p95_ms": 5.516,
+    "p99_ms": 5.898,
+    "avg_tokens": 153.4,
     "fresh_anchor_recall": 1.0,
     "stale_leak_rate": 0.0,
     "false_injection_rate": 0.0

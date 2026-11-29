@@ -10,8 +10,11 @@ from agentmem_core.lifecycle import content_hash, is_constraint
 def migrate_identifiers(store, tokenizer):
     conn = store.conn
     rebuild = []
-    for table in ("facts_fts", "facts_cold_fts", "raw_turns_fts"):
-        schema = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+    for table in ("facts_fts", "raw_turns_fts"):
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+        if row is None:
+            continue
+        schema = row[0]
         if tokenizer not in schema:
             rebuild.append(table)
             conn.execute(f"DROP TABLE {table}")
@@ -20,11 +23,10 @@ def migrate_identifiers(store, tokenizer):
     missing = store.get_meta("identifier_index_version") != "1"
     if not (missing or rebuild):
         return
-    for table, tier in (("facts_fts", "hot"), ("facts_cold_fts", "cold")):
-        if table in rebuild:
-            conn.executemany(f"INSERT INTO {table}(rowid,fact_id,user_id,agent_id,fts_tokens) VALUES (?,?,?,?,?)",
-                             ((*row[:4], tokenize_for_fts(row[4])) for row in conn.execute(
-                                 "SELECT rowid,id,user_id,agent_id,plain FROM facts WHERE tier=?", (tier,))))
+    if "facts_fts" in rebuild:
+        conn.executemany("INSERT INTO facts_fts(rowid,fact_id,user_id,agent_id,fts_tokens) VALUES (?,?,?,?,?)",
+                         ((*row[:4], tokenize_for_fts(row[4])) for row in conn.execute(
+                             "SELECT rowid,id,user_id,agent_id,plain FROM facts")))
     if missing or "raw_turns_fts" in rebuild:
         conn.execute("DELETE FROM raw_turns_fts")
         conn.executemany("INSERT INTO raw_turns_fts(rowid,fts_tokens) VALUES (?,?)",
@@ -90,12 +92,13 @@ def migrate_observation_rows(store):
 def migrate_legacy(store):
     conn = store.conn
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for table in ("blocks", "timeline"):
+    for table in ("blocks",):
+        if table not in tables:
+            continue
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         for column in ("user_id", "agent_id", "session_id"):
             if column not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'default'")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_timeline_scope ON timeline(user_id,agent_id,session_id,layer,position)")
     if not tables.intersection({"ingest", "lines", "line_history", "line_zkeys"}):
         return
 

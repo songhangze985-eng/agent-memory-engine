@@ -6,6 +6,7 @@ import math
 import re
 import time
 
+from agentmem_core.assembler import compact_evidence as _compact_evidence, fit_context as _fit_context
 from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.graph_enum import coverage_first_session_pack, enumerate_entity_graph_candidates
@@ -13,7 +14,6 @@ from agentmem_core.core.plan import QueryPlan, RecallConfig, build_query_plan
 from agentmem_core.core.scopes import ScopeChain, apply_scope_precedence
 from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence
 from agentmem_core.core.text import stem_terms
-from agentmem_core.engine import _compact_evidence, _fit_context
 from agentmem_core.extract import is_greeting
 from agentmem_core.identifiers import compares_versions
 from agentmem_core.router import CASUAL, route_query
@@ -406,6 +406,136 @@ def _search_raw_turns_exact_and_versions(
     return ordered[:top_n], empty_reason
 
 
+def _search_rules_exact_and_versions(
+    store,
+    qplan: QueryPlan,
+    *,
+    user_id: str,
+    agent_id: str,
+    session_id: str | None,
+    as_of: float | None,
+    packing_mode: str,
+    top_n: int = 24,
+) -> tuple[list[dict], str | None]:
+    """Precision-gated exact identifier & 8-type version retrieval directly over ``memory_rules``."""
+    include_sup = not qplan.exclude_superseded
+    candidates_by_id: dict[str, dict] = {}
+    empty_reason: str | None = None
+
+    if qplan.versions:
+        ver_keys: set[str] = set()
+        for v in qplan.versions:
+            ver_keys.add(version_key(v.numeric_tuple[: min(2, v.precision_depth)]))
+            ver_keys.add("version-range:" + v.product_family)
+        rule_hits = store.search_rule_identifiers(
+            ver_keys,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_sup,
+            ident_types=("version_precision",),
+            top_n=top_n * 2,
+        )
+        is_compare = compares_versions(qplan.query)
+        for row in rule_hits:
+            if as_of is not None:
+                if row.get("valid_from") is not None and float(row["valid_from"]) > float(as_of):
+                    continue
+                if row.get("expires_at") is not None and float(row["expires_at"]) <= float(as_of):
+                    continue
+            clean = strip_step_tags(row.get("plain") or row.get("text") or "")
+            f_vers = extract_versions(clean)
+            if not f_vers:
+                continue
+            best_conf = 0.0
+            best_grade = ""
+            best_pre = False
+            conflict = False
+            for qv in qplan.versions:
+                q_best = 0.0
+                for fv in f_vers:
+                    m = score_version_match(qv, fv)
+                    if m.confidence > q_best:
+                        q_best = float(m.confidence)
+                        best_grade = m.match_type
+                        best_pre = bool(fv.prerelease)
+                if q_best <= 0.0:
+                    conflict = True
+                best_conf = max(best_conf, q_best)
+            if not is_compare and not qplan.is_historical and (conflict or best_conf <= 0.0):
+                continue
+            cand = dict(row)
+            if packing_mode == "token_budget":
+                cand = _compact_evidence(qplan.query, cand)
+            cand["version_confidence"] = best_conf
+            cand["version_grade"] = best_grade
+            cand["version_prerelease"] = best_pre
+            cand["exact_ident_hit"] = best_conf > 0.0
+            cand["exact_hit_ratio"] = 1.0 if best_conf > 0.0 else 0.0
+            cand["ce_score"] = max(0.60, best_conf)
+            cand["final_score"] = max(0.60, best_conf)
+            candidates_by_id[cand["id"]] = cand
+        if not candidates_by_id and not qplan.is_historical and not is_compare:
+            empty_reason = "no_exact_version"
+
+    non_ver_idents = [item for item in qplan.identifiers if item.ident_type != "version"]
+    if non_ver_idents and empty_reason is None:
+        ident_norms = [item.ident_norm for item in non_ver_idents]
+        rule_hits = store.search_rule_identifiers(
+            ident_norms,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_sup,
+            top_n=top_n,
+        )
+        for row in rule_hits:
+            if as_of is not None:
+                if row.get("valid_from") is not None and float(row["valid_from"]) > float(as_of):
+                    continue
+                if row.get("expires_at") is not None and float(row["expires_at"]) <= float(as_of):
+                    continue
+            rid = row["id"]
+            ratio = min(1.0, float(row.get("exact_ident_hit", 1)) / max(1, len(non_ver_idents)))
+            if rid in candidates_by_id:
+                candidates_by_id[rid]["exact_ident_hit"] = True
+                candidates_by_id[rid]["exact_hit_ratio"] = max(candidates_by_id[rid]["exact_hit_ratio"], ratio)
+                candidates_by_id[rid]["final_score"] += 0.35 * ratio
+            else:
+                cand = dict(row)
+                if packing_mode == "token_budget":
+                    cand = _compact_evidence(qplan.query, cand)
+                cand["exact_ident_hit"] = True
+                cand["exact_hit_ratio"] = ratio
+                cand["ce_score"] = 0.78 + 0.20 * ratio
+                cand["final_score"] = 0.78 + 0.35 * ratio
+                candidates_by_id[rid] = cand
+        if not candidates_by_id:
+            empty_reason = "no_exact_identifier"
+
+    ordered = sorted(
+        candidates_by_id.values(),
+        key=lambda f: (
+            -float(f.get("version_confidence", 0.0)),
+            bool(f.get("version_prerelease")) if f.get("version_grade") == "CONTAINED_SPECIFIC" else False,
+            -float(f.get("exact_hit_ratio", 0.0)),
+            -float(f.get("final_score", 0.0)),
+            f["id"],
+        ),
+    )
+    return ordered[:top_n], empty_reason
+
+
+def _matches_recall_filter(item: dict, flt: RecallFilter | None) -> bool:
+    if flt is None:
+        return True
+    # Allow raw_turns to satisfy memory_types=("fact",) queries while respecting explicit scope/time filters
+    eff_item = item
+    if flt.memory_types is not None and item.get("memory_type") == "raw_turn" and "fact" in flt.memory_types:
+        eff_item = {**item, "memory_type": "fact"}
+    return flt.matches(eff_item)
+
+
 def unified_recall(
     engine,
     episodes: EpisodeLog,
@@ -428,14 +558,14 @@ def unified_recall(
     plan: QueryPlan | None = None,
     _trace: list[dict] | None = None,
 ) -> dict:
-    """Execute Raw-First unified recall: raw_turns hybrid RRF + exact/version + structured rules/beliefs."""
+    """Execute Raw-First unified recall directly over the 6-table RawFirstStore."""
     t_start = time.perf_counter()
     cfg = config or RecallConfig()
     qplan = plan or build_query_plan(query, reference_time=reference_time, config=cfg)
     scope = (user_id, agent_id, session_id)
     effective_top_k = top_k if top_k is not None else (35 if packing_mode == "token_budget" or mode == "reconstructive" else 10)
     effective_packing = packing_mode or ("token_budget" if top_k is None else "top_k")
-    eff_as_of = None if qplan.is_historical else reference_time
+    eff_as_of = None if qplan.is_historical else (filters.as_of if (filters is not None and filters.as_of is not None) else reference_time)
 
     # 0. Fast casual greeting bypass (0 LLM, <0.05ms)
     if (
@@ -470,62 +600,68 @@ def unified_recall(
             "episode_fallback_turns": [],
         }
 
-    # 1. Check whether structured facts/rules/beliefs exist for this scope (O(1) indexed probe!)
-    has_structured = engine.store.has_structured_facts(user_id=user_id, agent_id=agent_id)
-    trace_arg = {"_trace": _trace} if _trace is not None else {}
+    parsed_q = dict(qplan.parsed)
+    if qplan.is_historical:
+        parsed_q["query_type"] = "TIME_TRAVEL"
+    result = {
+        "route": "TASK_RAW_FIRST",
+        "hits": [],
+        "ranked": [],
+        "outer": [],
+        "inner": [],
+        "belt": [],
+        "drilldown_turns": [],
+        "temporal_intent": vars(qplan.temporal),
+        "gate_stats": {"candidate_count": 0, "max_ce_score": 0.0, "tau_abs": 0.12, "empty_reason": None, "bipolar_enabled": cfg.enable_bipolar},
+        "matched_entities": [],
+        "packing_mode": effective_packing,
+        "epistemic_scopes": filters.scopes if filters is not None else None,
+        "validity_as_of": eff_as_of,
+        "empty_retrieval": True,
+        "empty_recall": True,
+        "parsed_query": parsed_q,
+        "context": "",
+        "retrieval_ms": 0.0,
+        "scope": {"user_id": user_id, "agent_id": agent_id, "session_id": session_id},
+    }
 
-    if has_structured:
-        result = engine.retrieve(
+    # 1. Check whether structured rules/beliefs exist in memory_rules (O(1) indexed probe!)
+    has_structured = engine.store.has_structured_facts(user_id=user_id, agent_id=agent_id)
+    ranked: list[dict] = []
+
+    if has_structured and not qplan.identifiers and not qplan.versions:
+        rule_hits = engine.store.search_rules_hybrid(
             query,
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
-            token_budget=token_budget,
-            read_only=True,
-            mutate_stats=False,
-            mode=mode if cfg.enable_entity_graph else "single_query",
-            filters=filters,
-            include_cold=include_cold or qplan.is_historical,
-            top_k=top_k,
-            timestamp=reference_time,
-            reference_time=reference_time,
-            packing_mode=effective_packing,
-            enable_bipolar=cfg.enable_bipolar,
-            **trace_arg,
+            include_superseded=not qplan.exclude_superseded,
+            as_of=eff_as_of,
+            top_n=max(effective_top_k, 30),
         )
-        if result.get("route") == CASUAL:
-            # Structured-fact router may say CASUAL simply because entities live in Raw-First raw_turns.
-            # Real greetings were already short-circuited at Step 0; continue to raw_turns hybrid RRF.
-            result = {**result, "route": "TASK_RAW_FIRST", "ranked": []}
-    else:
-        parsed_q = dict(qplan.parsed)
-        if qplan.is_historical:
-            parsed_q["query_type"] = "TIME_TRAVEL"
-        result = {
-            "route": "TASK_RAW_FIRST",
-            "hits": [],
-            "ranked": [],
-            "outer": [],
-            "inner": [],
-            "belt": [],
-            "drilldown_turns": [],
-            "temporal_intent": vars(qplan.temporal),
-            "gate_stats": {"candidate_count": 0, "max_ce_score": 0.0, "tau_abs": 0.12, "empty_reason": None, "bipolar_enabled": cfg.enable_bipolar},
-            "matched_entities": [],
-            "packing_mode": effective_packing,
-            "epistemic_scopes": filters.scopes if filters is not None else None,
-            "validity_as_of": eff_as_of,
-            "empty_retrieval": True,
-            "empty_recall": True,
-            "parsed_query": parsed_q,
-            "context": "",
-            "retrieval_ms": 0.0,
-            "scope": {"user_id": user_id, "agent_id": agent_id, "session_id": session_id},
-        }
+        if filters is not None:
+            rule_hits = [r for r in rule_hits if _matches_recall_filter(r, filters)]
+        if rule_hits:
+            max_rrf = max((float(r.get("rule_rrf_score") or 0.0) for r in rule_hits), default=1.0) or 1.0
+            for r in rule_hits:
+                r["rrf_norm"] = float(r.get("rule_rrf_score") or 0.0) / max_rrf
+            reranker = getattr(engine, "reranker", None)
+            if reranker is not None:
+                ce_scores = reranker.score(query, rule_hits)
+                for r, sc in zip(rule_hits, ce_scores):
+                    r["ce_score"] = float(sc)
+                    r["final_score"] = 0.65 * float(sc) + 0.35 * float(r["rrf_norm"])
+            rule_hits = [
+                r for r in rule_hits
+                if float(r.get("ce_score") or 0.0) >= 0.08 or float(r.get("vector_score") or 0.0) >= 0.25 or r.get("bm25_score") is not None
+            ]
+            rule_hits.sort(key=lambda r: (-float(r.get("final_score") or 0.0), r["id"]))
+            for r in rule_hits:
+                if effective_packing == "token_budget":
+                    r = _compact_evidence(query, r)
+                ranked.append(r)
 
-    ranked = list(result.get("ranked") or ())
-
-    # 1b. Exact Identifier & 8-Type Version Precision Channel over raw_turns (+ structured facts)
+    # 1b. Exact Identifier & 8-Type Version Precision Channel over BOTH raw_turns & memory_rules
     if qplan.identifiers or qplan.versions:
         raw_exact, raw_empty_reason = _search_raw_turns_exact_and_versions(
             engine.store,
@@ -537,22 +673,40 @@ def unified_recall(
             packing_mode=effective_packing,
             top_n=max(effective_top_k, 24),
         )
-        if raw_exact:
-            seen_ids = {f["id"] for f in ranked}
-            for item in raw_exact:
+        rule_exact: list[dict] = []
+        rule_empty_reason: str | None = None
+        if has_structured:
+            rule_exact, rule_empty_reason = _search_rules_exact_and_versions(
+                engine.store,
+                qplan,
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                as_of=eff_as_of,
+                packing_mode=effective_packing,
+                top_n=max(effective_top_k, 24),
+            )
+        combined_exact = [item for item in (*rule_exact, *raw_exact) if _matches_recall_filter(item, filters)]
+        if combined_exact:
+            seen_ids: set[str] = set()
+            deduped: list[dict] = []
+            for item in combined_exact:
                 if item["id"] not in seen_ids:
-                    ranked.append(item)
+                    deduped.append(item)
                     seen_ids.add(item["id"])
-            ranked.sort(
+            deduped.sort(
                 key=lambda f: (
                     -float(f.get("version_confidence", 0.0)),
+                    bool(f.get("version_prerelease")) if f.get("version_grade") == "CONTAINED_SPECIFIC" else False,
                     -float(f.get("exact_hit_ratio", 0.0)),
                     -float(f.get("final_score", 0.0)),
+                    f["id"],
                 )
             )
+            ranked = deduped
             result["gate_stats"] = {**(result.get("gate_stats") or {}), "empty_reason": None}
-        elif not ranked:
-            empty_reason = (result.get("gate_stats") or {}).get("empty_reason") or raw_empty_reason
+        else:
+            empty_reason = rule_empty_reason or raw_empty_reason
             if empty_reason in {"no_exact_version", "no_exact_identifier"}:
                 result["gate_stats"] = {**(result.get("gate_stats") or {}), "empty_reason": empty_reason}
                 return {**result, "ranked": [], "empty_recall": True, "query_plan": qplan, "episode_fallback_turns": []}
@@ -585,6 +739,21 @@ def unified_recall(
             top_n=50,
             rrf_k=60,
         )
+        if filters is not None and ep_hits:
+            filtered_ep: list[dict] = []
+            for h in ep_hits:
+                role = str(h.get("role") or "user")
+                ep_scope = "experience" if role in {"assistant", "tool"} else "world"
+                probe = {
+                    "memory_type": "raw_turn",
+                    "epistemic_scope": ep_scope,
+                    "event_time_start": float(h.get("event_ts") or 0.0),
+                    "valid_from": h.get("valid_from"),
+                    "expires_at": h.get("expires_at"),
+                }
+                if _matches_recall_filter(probe, filters):
+                    filtered_ep.append(h)
+            ep_hits = filtered_ep
         if ep_hits:
             turn_ids = [int(h["turn_id"]) for h in ep_hits]
             if _trace is not None:

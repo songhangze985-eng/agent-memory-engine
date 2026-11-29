@@ -112,3 +112,66 @@ def decay_factor(fact, as_of, half_life_days):
     accessed = fact["last_accessed_at"]
     elapsed = max(0, as_of - (fact["ingest_time"] if accessed is None else accessed)) / DAY
     return 2 ** (-elapsed / half_life_days)
+
+
+INNER = "INNER"
+BELT = "BELT"
+OUTER = "OUTER"
+NEWS_KEY = "话题:时事杂讯"
+NEWS_TOPIC = "时事杂讯"
+MIN_REL = 0.08
+EPSILON = 0.05
+ACTIONS = frozenset({
+    "APPEND_ADJACENT_LINE",
+    "INSERT_ISOLATED_LINE",
+    "OVERWRITE_SAME_LINE",
+    "DELETE_LINE",
+    "TEMPORARY_OVERRIDE",
+    "NOOP",
+})
+
+
+def unit_interval(value, default: float = 0.0) -> float:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if x != x:
+        return float(default)
+    return 0.0 if x < 0.0 else 1.0 if x > 1.0 else x
+
+
+def inner_boundary(radius: float, default: float = 0.25) -> float:
+    val = unit_interval(radius, default)
+    return max(0.05, min(0.85, val))
+
+
+def consolidation_count(fact: dict) -> int:
+    turns = fact.get("source_turn_ids") or ()
+    return max(1, len(turns)) + int(fact.get("hit_count") or 0)
+
+
+def is_noise(fact: dict) -> bool:
+    if not isinstance(fact, dict):
+        return False
+    return fact.get("topic") == NEWS_TOPIC or NEWS_KEY in (fact.get("zkeys") or ())
+
+
+def is_override(fact: dict) -> bool:
+    if not isinstance(fact, dict):
+        return False
+    return bool(fact.get("is_conflict_or_override") or fact.get("is_constraint"))
+
+
+def format_fact_line(timestamp, text: str, isolated: bool = False) -> str:
+    clean = " ".join((text or "").split())
+    prefix = "* " if isolated else "- "
+    return f"{prefix}{clean}"
+
+
+def line_body(formatted: str) -> str:
+    text = (formatted or "").strip()
+    if text.startswith(("- ", "* ")):
+        text = text[2:].strip()
+    text = re.sub(r"^\[\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?Z?)?\]\s*", "", text)
+    return text.strip()
