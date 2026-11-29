@@ -48,42 +48,6 @@ _BETWEEN_SPLIT = re.compile(r"\bbetween\s+(?:the\s+day\s+)?(.+?)\s+and\s+(?:the\
 _SINCE_WHEN_SPLIT = re.compile(r"\bsince\s+(.+?)\s+when\s+(.+?)[\?？]?$", re.I)
 
 
-def light_stem(word: str) -> str:
-    """Lightweight deterministic English suffix normalizer (fixes graduate/graduated mismatch)."""
-    w = word.casefold()
-    if len(w) <= 3 or not w.isascii() or w.isdigit():
-        return w
-    for suffix, repl in (
-        ("ies", "y"),
-        ("ied", "y"),
-        ("ing", ""),
-        ("ations", "at"),
-        ("ation", "at"),
-        ("ments", "ment"),
-        ("ness", ""),
-        ("ed", ""),
-        ("es", ""),
-        ("ly", ""),
-        ("s", ""),
-    ):
-        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
-            stem = w[: -len(suffix)] + repl
-            if len(stem) >= 3:
-                return stem
-    return w
-
-
-def stem_terms(text: str) -> set[str]:
-    cleaned = strip_step_tags(text or "")
-    out: set[str] = set()
-    for match in _WORD.finditer(cleaned):
-        tok = match.group(0).casefold()
-        if tok in _STOP or (len(tok) == 1 and tok.isascii() and not tok.isdigit()):
-            continue
-        out.add(light_stem(tok))
-    return out
-
-
 def stem_evidence_matches_query(
     query: str,
     text: str,
@@ -514,7 +478,8 @@ def unified_answer(engine, query: str, bundle: dict, *, calculator=None) -> dict
                 approved, unresolved = assess_claims(data, eligible, claim_time=bundle.get("validity_as_of"))
                 if approved:
                     text = " ".join(c["text"] for c in approved)
-                    resp = (data["final_answer"] if not unresolved and "claims" not in data else text) or refusal
+                    final_ans = data["final_answer"].strip()
+                    resp = (final_ans if (not unresolved and final_ans) else text) or refusal
                     return {
                         **bundle,
                         "response": resp,

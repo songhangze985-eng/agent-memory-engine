@@ -1,11 +1,12 @@
 """Zero-dependency JSON-RPC 2.0 MCP stdio server exposing UnifiedToolRegistry."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from agentmem_core.adapters.registry import UnifiedToolRegistry
 from agentmem_core.core.engine import UnifiedMemoryEngine
@@ -48,6 +49,8 @@ class MCPServer:
                 args["repo_id"] = self.repo_id
             if self.project_id and "project_id" not in args:
                 args["project_id"] = self.project_id
+        if tool_name in {"memory_configure_sharing"} and self.repo_id and "repo_id" not in args:
+            args["repo_id"] = self.repo_id
         if tool_name in {"memory_ingest_event", "memory_verify_anchors", "memory_write_rule"}:
             if self.repo_root and "repo_root" not in args:
                 args["repo_root"] = self.repo_root
@@ -121,15 +124,35 @@ class MCPServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
-        """Run JSON-RPC 2.0 loop supporting both newline-delimited JSON and Content-Length framing."""
-        in_stream = stdin or sys.stdin
-        out_stream = stdout or sys.stdout
+    @staticmethod
+    def _is_binary_stream(stream: Any) -> bool:
+        return isinstance(stream, (io.RawIOBase, io.BufferedIOBase)) or "b" in str(getattr(stream, "mode", ""))
+
+    @staticmethod
+    def _read_utf8_bytes_from_text(in_stream: TextIO, byte_len: int) -> str:
+        """Read exact UTF-8 byte count from a TextIO stream (prevents multibyte/CJK framing over-reads)."""
+        chunks: list[str] = []
+        consumed = 0
+        while consumed < byte_len:
+            ch = in_stream.read(1)
+            if not ch:
+                break
+            chunks.append(ch)
+            consumed += len(ch.encode("utf-8"))
+        return "".join(chunks)
+
+    def serve_stdio(self, stdin: TextIO | BinaryIO | None = None, stdout: TextIO | BinaryIO | None = None) -> int:
+        """Run JSON-RPC 2.0 loop supporting both newline-delimited JSON and UTF-8 byte-exact Content-Length framing."""
+        in_stream: Any = stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin)
+        out_stream: Any = stdout if stdout is not None else getattr(sys.stdout, "buffer", sys.stdout)
+        in_binary = self._is_binary_stream(in_stream)
+        out_binary = self._is_binary_stream(out_stream)
 
         while True:
-            line = in_stream.readline()
-            if not line:
+            raw_line = in_stream.readline()
+            if not raw_line:
                 break
+            line = raw_line.decode("utf-8", errors="replace") if in_binary else str(raw_line)
             stripped = line.strip()
             if not stripped:
                 continue
@@ -138,10 +161,17 @@ class MCPServer:
                 length = int(stripped.split(":", 1)[1].strip())
                 # Consume remaining header lines up to blank separator
                 while True:
-                    hdr = in_stream.readline()
-                    if not hdr or not hdr.strip():
+                    hdr_raw = in_stream.readline()
+                    if not hdr_raw:
                         break
-                body = in_stream.read(length)
+                    hdr = hdr_raw.decode("utf-8", errors="replace") if in_binary else str(hdr_raw)
+                    if not hdr.strip():
+                        break
+                if in_binary:
+                    body_bytes = in_stream.read(length)
+                    body = body_bytes.decode("utf-8", errors="replace") if isinstance(body_bytes, (bytes, bytearray)) else str(body_bytes)
+                else:
+                    body = self._read_utf8_bytes_from_text(in_stream, length)
                 use_framing = True
             else:
                 body = stripped
@@ -161,11 +191,18 @@ class MCPServer:
             if resp is None:
                 continue
             encoded = json.dumps(resp, ensure_ascii=False, default=str)
+            raw_bytes = encoded.encode("utf-8")
             if use_framing:
-                raw_bytes = encoded.encode("utf-8")
-                out_stream.write(f"Content-Length: {len(raw_bytes)}\r\n\r\n{encoded}")
+                header = f"Content-Length: {len(raw_bytes)}\r\n\r\n"
+                if out_binary:
+                    out_stream.write(header.encode("ascii") + raw_bytes)
+                else:
+                    out_stream.write(header + encoded)
             else:
-                out_stream.write(encoded + "\n")
+                if out_binary:
+                    out_stream.write(raw_bytes + b"\n")
+                else:
+                    out_stream.write(encoded + "\n")
             out_stream.flush()
         return 0
 

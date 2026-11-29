@@ -29,7 +29,7 @@ def test_salience_gate_and_state_machine_contracts():
 def test_vfs_shim_write_lock_compaction_rollback_and_zero_vfs_nodes(tmp_path):
     engine = VFSMemoryEngine(tmp_path / "vfs.db", transcript_dir=tmp_path / "l0", max_notes_per_dir=2)
     try:
-        # Must use ONLY the 6 consolidated core tables (no legacy vfs_nodes table!)
+        # Must use ONLY the 6+1 consolidated tables (no legacy vfs_nodes table!)
         assert set(engine.store.table_names()) == {
             "raw_turns",
             "memory_rules",
@@ -37,6 +37,7 @@ def test_vfs_shim_write_lock_compaction_rollback_and_zero_vfs_nodes(tmp_path):
             "memory_vectors",
             "exact_identifiers",
             "fact_code_anchors",
+            "runtime_state",
         }
 
         rec = engine.append_transcript("SQLite WAL mode fixed lock errors.", session_id="s1", timestamp=100.0)
@@ -136,6 +137,7 @@ def test_vfs_lancedb_url_and_http_shim(tmp_path):
             "memory_vectors",
             "exact_identifiers",
             "fact_code_anchors",
+            "runtime_state",
         }
     finally:
         vfs.close()
@@ -150,7 +152,7 @@ def test_vfs_lancedb_url_and_http_shim(tmp_path):
     # HTTP /v2/vfs/* routes run through the single 6-table core
     headers = {"Authorization": "Bearer top-secret"}
     with TestClient(create_app(db_url=str(tmp_path / "http.db"), api_key="top-secret")) as client:
-        assert client.get("/v2/vfs/health", headers=headers).json()["schema"] == "raw-first-6-tables"
+        assert client.get("/v2/vfs/health", headers=headers).json()["schema"] == "raw-first-6+1-tables"
         w = client.post(
             "/v2/vfs/write-rule",
             headers=headers,

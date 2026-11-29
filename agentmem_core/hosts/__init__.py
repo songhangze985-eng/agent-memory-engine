@@ -44,22 +44,49 @@ def install_host(
     *,
     db_path: str | Path | None = None,
     user_id: str = "default",
+    agent_id: str | None = None,
     profile: str = "coding",
     repo_id: str | None = None,
+    isolate_host: bool = False,
     command: str = "agentmem-core",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     canonical = resolve_host_name(host)
+    eff_agent = agent_id or canonical
     if canonical == "claude-code":
         return install_claude_code(
-            repo_root, db_path=db_path, user_id=user_id, profile=profile, repo_id=repo_id, command=command, dry_run=dry_run
+            repo_root,
+            db_path=db_path,
+            user_id=user_id,
+            agent_id=eff_agent,
+            profile=profile,
+            repo_id=repo_id,
+            isolate_host=isolate_host,
+            command=command,
+            dry_run=dry_run,
         )
     if canonical == "codex":
         return install_codex(
-            repo_root, db_path=db_path, user_id=user_id, profile=profile, repo_id=repo_id, command=command, dry_run=dry_run
+            repo_root,
+            db_path=db_path,
+            user_id=user_id,
+            agent_id=eff_agent,
+            profile=profile,
+            repo_id=repo_id,
+            isolate_host=isolate_host,
+            command=command,
+            dry_run=dry_run,
         )
     return install_opencode(
-        repo_root, db_path=db_path, user_id=user_id, profile=profile, repo_id=repo_id, command=command, dry_run=dry_run
+        repo_root,
+        db_path=db_path,
+        user_id=user_id,
+        agent_id=eff_agent,
+        profile=profile,
+        repo_id=repo_id,
+        isolate_host=isolate_host,
+        command=command,
+        dry_run=dry_run,
     )
 
 
@@ -70,18 +97,34 @@ def handle_host_hook(
     engine: UnifiedMemoryEngine,
     *,
     user_id: str = "default",
+    agent_id: str | None = None,
     repo_id: str | None = None,
     repo_root: str | Path | None = None,
     profile: str = "coding",
 ) -> dict[str, Any]:
     canonical = resolve_host_name(host)
+    eff_agent = agent_id or canonical
     if canonical == "claude-code":
         return handle_claude_code_hook(
-            event_name, payload, engine, user_id=user_id, repo_id=repo_id, repo_root=repo_root, profile=profile
+            event_name,
+            payload,
+            engine,
+            user_id=user_id,
+            agent_id=eff_agent,
+            repo_id=repo_id,
+            repo_root=repo_root,
+            profile=profile,
         )
     if canonical == "codex":
         return handle_codex_hook(
-            event_name, payload, engine, user_id=user_id, repo_id=repo_id, repo_root=repo_root, profile=profile
+            event_name,
+            payload,
+            engine,
+            user_id=user_id,
+            agent_id=eff_agent,
+            repo_id=repo_id,
+            repo_root=repo_root,
+            profile=profile,
         )
     raise ValueError(f"host {canonical!r} uses MCP directly and does not define shell hook events")
 

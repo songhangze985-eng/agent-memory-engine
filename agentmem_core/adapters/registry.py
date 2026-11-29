@@ -224,6 +224,16 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         required=(),
         http_path="/v2/memory/forget",
     ),
+    ToolSpec(
+        name="memory_configure_sharing",
+        description="Inspect or configure cross-agent memory sharing policy ('share' or 'isolate') for this workspace.",
+        parameters={
+            "mode": {"type": ["string", "null"], "enum": ["share", "isolate", None]},
+            "repo_id": {"type": ["string", "null"]},
+        },
+        required=(),
+        http_path="/v2/memory/sharing",
+    ),
 )
 
 TOOL_SPECS_BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in _TOOL_SPECS}
@@ -441,3 +451,8 @@ class UnifiedToolRegistry:
     def _handle_memory_forget(self, target=None, query=None, hard: bool = False):
         deleted = self.engine.forget(target, query=query, hard=hard, user_id=self.user_id, agent_id=self.agent_id)
         return {"deleted": bool(deleted), "hard": hard}
+
+    def _handle_memory_configure_sharing(self, mode: str | None = None, repo_id: str | None = None):
+        if mode is not None:
+            return self.engine.set_agent_sharing(mode, user_id=self.user_id, agent_id=self.agent_id, repo_id=repo_id)
+        return self.engine.check_cross_agent_sharing(user_id=self.user_id, agent_id=self.agent_id, repo_id=repo_id)

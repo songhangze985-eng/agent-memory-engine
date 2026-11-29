@@ -17,6 +17,8 @@ EXPECTED_CORE_TABLES = frozenset({
     "exact_identifiers",
     "fact_code_anchors",
 })
+EXPECTED_RUNTIME_TABLES = frozenset({"runtime_state"})
+EXPECTED_ALL_TABLES = EXPECTED_CORE_TABLES | EXPECTED_RUNTIME_TABLES
 
 REMOVED_LEGACY_FILES = (
     "agentmem_core/notebook.py",
@@ -61,13 +63,15 @@ def test_unified_engine_uses_exact_6_core_tables_and_zero_legacy_tables(tmp_path
     engine = UnifiedMemoryEngine(tmp_path / "six_tables.db")
     try:
         tables = set(engine.store.table_names())
-        assert tables == EXPECTED_CORE_TABLES
+        assert tables == EXPECTED_ALL_TABLES
         assert tables.isdisjoint(FORBIDDEN_LEGACY_TABLES)
 
         health = engine.health_check()
         assert health["ok"] is True
-        assert health["schema"] == "raw-first-6-tables"
-        assert set(health["tables"]) == EXPECTED_CORE_TABLES
+        assert health["schema"] == "raw-first-6+1-tables"
+        assert set(health["core_tables"]) == EXPECTED_CORE_TABLES
+        assert set(health["runtime_tables"]) == EXPECTED_RUNTIME_TABLES
+        assert set(health["tables"]) == EXPECTED_ALL_TABLES
     finally:
         engine.close()
 
@@ -186,6 +190,6 @@ def test_raw_first_1000_turn_write_throughput_and_all_moats(tmp_path):
             profile="coding",
         )
         assert amb["llm_calls"] == 0 and not amb["empty_recall"]
-        assert set(engine.store.table_names()) == EXPECTED_CORE_TABLES
+        assert set(engine.store.table_names()) == EXPECTED_ALL_TABLES
     finally:
         engine.close()

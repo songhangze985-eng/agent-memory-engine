@@ -150,7 +150,7 @@ def test_same_core_passes_conversational_and_coding_contracts(tmp_path):
         assert "/strategies/test.md" in code_ctx["system_prefix"]
         assert "Directory Outline" in code_ctx["dynamic_memory"]
 
-        # Verify consolidated 6-table Raw-First schema: ZERO legacy facts/blocks/vfs_nodes tables!
+        # Verify consolidated 6+1 table Raw-First schema: ZERO legacy facts/blocks/vfs_nodes tables!
         tables = set(engine.store.table_names())
         assert tables == {
             "raw_turns",
@@ -159,6 +159,7 @@ def test_same_core_passes_conversational_and_coding_contracts(tmp_path):
             "memory_vectors",
             "exact_identifiers",
             "fact_code_anchors",
+            "runtime_state",
         }
         assert "vfs_nodes" not in tables
         assert "facts" not in tables

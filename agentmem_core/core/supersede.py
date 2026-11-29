@@ -179,26 +179,35 @@ class SlotSupersedeTracker:
     def __init__(self, store):
         self.store = store
 
-    def superseded_fact_ids(self, *, user_id: str = "default", agent_id: str = "default") -> set[str]:
+    def superseded_fact_ids(self, *, user_id: str = "default", agent_id: str | tuple[str, ...] | list[str] = "default") -> set[str]:
+        from agentmem_core.storage.raw_first import _agent_sql
+
+        a_clause, a_args = _agent_sql(agent_id)
         trows = self.store.conn.execute(
-            "SELECT turn_id FROM raw_turns WHERE user_id=? AND agent_id=? AND status='superseded'",
-            (user_id, agent_id),
+            f"SELECT turn_id FROM raw_turns WHERE user_id=? AND {a_clause} AND status='superseded'",
+            (user_id, *a_args),
         ).fetchall()
         return {f"turn:{int(r['turn_id'])}" for r in trows}
 
-    def superseding_fact_ids(self, *, user_id: str = "default", agent_id: str = "default") -> set[str]:
+    def superseding_fact_ids(self, *, user_id: str = "default", agent_id: str | tuple[str, ...] | list[str] = "default") -> set[str]:
+        from agentmem_core.storage.raw_first import _agent_sql
+
+        a_clause, a_args = _agent_sql(agent_id)
         trows = self.store.conn.execute(
-            """SELECT DISTINCT superseded_by FROM raw_turns
-               WHERE user_id=? AND agent_id=? AND superseded_by IS NOT NULL""",
-            (user_id, agent_id),
+            f"""SELECT DISTINCT superseded_by FROM raw_turns
+                WHERE user_id=? AND {a_clause} AND superseded_by IS NOT NULL""",
+            (user_id, *a_args),
         ).fetchall()
         return {f"turn:{int(r['superseded_by'])}" for r in trows if r["superseded_by"] is not None}
 
-    def chain_for_facts(self, fact_ids: list[str], *, user_id: str = "default", agent_id: str = "default") -> dict[str, list[dict]]:
+    def chain_for_facts(self, fact_ids: list[str], *, user_id: str = "default", agent_id: str | tuple[str, ...] | list[str] = "default") -> dict[str, list[dict]]:
         """Return ordered slot-revision chains ``slot_key -> [oldest..newest]`` touching any of ``fact_ids``."""
+        from agentmem_core.storage.raw_first import _agent_sql
+
         ids = list(dict.fromkeys(fact_ids))
         if not ids:
             return {}
+        a_clause, a_args = _agent_sql(agent_id)
         chains: dict[str, list[dict]] = {}
         turn_ids = [
             int(i.split(":", 1)[1])
@@ -209,17 +218,17 @@ class SlotSupersedeTracker:
             ph = ",".join("?" for _ in turn_ids)
             tslots = self.store.conn.execute(
                 f"""SELECT DISTINCT slot_key FROM raw_turns
-                    WHERE user_id=? AND agent_id=? AND slot_key IS NOT NULL AND turn_id IN ({ph})""",
-                (user_id, agent_id, *turn_ids),
+                    WHERE user_id=? AND {a_clause} AND slot_key IS NOT NULL AND turn_id IN ({ph})""",
+                (user_id, *a_args, *turn_ids),
             ).fetchall()
             for srow in tslots:
                 skey = srow["slot_key"]
                 members = self.store.conn.execute(
-                    """SELECT turn_id, text, event_ts, mention_time, occurrence_start, status, slot_key, slot_value, superseded_by
-                       FROM raw_turns
-                       WHERE user_id=? AND agent_id=? AND slot_key=? AND status != 'deleted'
-                       ORDER BY COALESCE(occurrence_start, event_ts) ASC, turn_id ASC""",
-                    (user_id, agent_id, skey),
+                    f"""SELECT turn_id, text, event_ts, mention_time, occurrence_start, status, slot_key, slot_value, superseded_by
+                        FROM raw_turns
+                        WHERE user_id=? AND {a_clause} AND slot_key=? AND status != 'deleted'
+                        ORDER BY COALESCE(occurrence_start, event_ts) ASC, turn_id ASC""",
+                    (user_id, *a_args, skey),
                 ).fetchall()
                 if len(members) >= 2:
                     chains[skey] = [

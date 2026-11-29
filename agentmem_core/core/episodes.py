@@ -173,10 +173,13 @@ class EpisodeLog:
         chosen_tids = [tid for tid, *_ in scored_tids]
         ph = ",".join("?" for _ in chosen_tids)
         status_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        from agentmem_core.storage.raw_first import _agent_sql
+
+        a_clause, a_args = _agent_sql(agent_id)
         rows = self.store.conn.execute(
             f"""SELECT * FROM raw_turns
-                WHERE user_id=? AND agent_id=? AND {status_sql} AND turn_id IN ({ph})""",
-            (user_id, agent_id, *chosen_tids),
+                WHERE user_id=? AND {a_clause} AND {status_sql} AND turn_id IN ({ph})""",
+            (user_id, *a_args, *chosen_tids),
         ).fetchall()
         row_by_tid = {int(r["turn_id"]): dict(r) for r in rows}
         out: list[dict] = []
