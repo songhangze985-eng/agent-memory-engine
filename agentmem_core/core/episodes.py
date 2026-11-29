@@ -309,6 +309,8 @@ class EpisodeLog:
         agent_id: str = "default",
         session_id: str | None = None,
         model_name: str = "",
+        include_superseded: bool = False,
+        as_of: float | None = None,
         top_n: int = 50,
     ) -> list[dict]:
         """Fast dense cosine search over indexed raw turns."""
@@ -347,7 +349,7 @@ class EpisodeLog:
         if mat.shape[1] != q.size:
             return []
         sims = mat @ q
-        k = min(int(top_n), len(tids))
+        k = min(int(top_n) + 12, len(tids))
         if len(tids) > k:
             part = np.argpartition(-sims, k - 1)[:k]
             top_indices = part[np.argsort(-sims[part], kind="stable")]
@@ -364,10 +366,15 @@ class EpisodeLog:
 
         chosen_tids = [tid for tid, _ in scored]
         placeholders = ",".join("?" for _ in chosen_tids)
+        status_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
         rows = self.store.conn.execute(
-            f"""SELECT turn_id, session_id, role, text, event_ts, ingest_ts, speaker, mention_time
+            f"""SELECT turn_id, user_id, agent_id, session_id, role, text,
+                       event_ts, ingest_ts, speaker, mention_time,
+                       scope_key, override_key, status, valid_from, valid_until,
+                       expires_at, occurrence_start, slot_key, slot_value,
+                       superseded_by, is_taboo, is_constraint, preference_json
                 FROM raw_turns
-                WHERE user_id=? AND agent_id=? AND turn_id IN ({placeholders})""",
+                WHERE user_id=? AND agent_id=? AND {status_sql} AND turn_id IN ({placeholders})""",
             (user_id, agent_id, *chosen_tids),
         ).fetchall()
         row_by_tid = {int(r["turn_id"]): dict(r) for r in rows}
@@ -376,10 +383,21 @@ class EpisodeLog:
             row = row_by_tid.get(tid)
             if row is None:
                 continue
+            if as_of is not None:
+                vf = row.get("valid_from")
+                exp = row.get("expires_at")
+                if vf is not None and float(vf) > float(as_of):
+                    continue
+                if exp is not None and float(exp) <= float(as_of):
+                    continue
             row["vec_score"] = sim
-            row["scope_key"] = scope_by_tid.get(tid, f"user:{user_id}" if user_id else "global")
-            row["occurrence_start"] = occ_by_tid.get(tid)
+            if not row.get("scope_key") or row.get("scope_key") == "global":
+                row["scope_key"] = scope_by_tid.get(tid, row.get("scope_key") or (f"user:{user_id}" if user_id else "global"))
+            if row.get("occurrence_start") is None:
+                row["occurrence_start"] = occ_by_tid.get(tid)
             out.append(row)
+            if len(out) >= top_n:
+                break
         return out
 
     def search_fts(
@@ -389,6 +407,7 @@ class EpisodeLog:
         user_id: str = "default",
         agent_id: str = "default",
         session_id: str | None = None,
+        include_superseded: bool = False,
         top_n: int = 30,
     ) -> list[dict]:
         """Turn-level BM25 search directly over ``raw_turns_fts``."""
@@ -397,6 +416,7 @@ class EpisodeLog:
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
+            include_superseded=include_superseded,
             top_n=top_n,
         )
 
@@ -409,10 +429,13 @@ class EpisodeLog:
         agent_id: str = "default",
         session_id: str | None = None,
         reference_time: float | None = None,
+        include_superseded: bool = False,
+        as_of: float | None = None,
+        preference_query: bool = False,
         top_n: int = 50,
         rrf_k: int = 60,
     ) -> list[dict]:
-        """First-class turn-level hybrid RRF (BM25 + dense cosine + speaker/calendar signals)."""
+        """First-class turn-level hybrid RRF (BM25 + dense cosine + speaker/calendar/preference signals)."""
         q_stems = stem_features(query or "")
         q_ext = (f"{query} {' '.join(q_stems)}").strip() if q_stems else (query or "")
 
@@ -421,8 +444,15 @@ class EpisodeLog:
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
+            include_superseded=include_superseded,
             top_n=top_n,
         )
+        if as_of is not None:
+            bm25_hits = [
+                h for h in bm25_hits
+                if (h.get("valid_from") is None or float(h["valid_from"]) <= float(as_of))
+                and (h.get("expires_at") is None or float(h["expires_at"]) > float(as_of))
+            ]
         vec_hits: list[dict] = []
         model_name = getattr(embedder, "model_name", "") if embedder is not None else ""
         if embedder is not None and q_ext:
@@ -433,6 +463,8 @@ class EpisodeLog:
                 agent_id=agent_id,
                 session_id=session_id,
                 model_name=model_name,
+                include_superseded=include_superseded,
+                as_of=as_of,
                 top_n=top_n,
             )
         if not bm25_hits and not vec_hits:
@@ -446,18 +478,24 @@ class EpisodeLog:
         vec_ranks: dict[int, int] = {}
 
         for rank, h in enumerate(bm25_hits, start=1):
+            if h.get("role") == "system":
+                continue
             tid = int(h["turn_id"])
             scores[tid] = scores.get(tid, 0.0) + 1.0 / (rrf_k + rank)
             bm25_ranks[tid] = rank
             entry = dict(h)
             if tid in bucket:
-                entry["scope_key"] = bucket[tid][1]
-                entry["occurrence_start"] = bucket[tid][2]
+                if not entry.get("scope_key") or entry.get("scope_key") == "global":
+                    entry["scope_key"] = bucket[tid][1]
+                if entry.get("occurrence_start") is None:
+                    entry["occurrence_start"] = bucket[tid][2]
             else:
                 entry.setdefault("scope_key", default_scope)
             by_tid[tid] = entry
 
         for rank, h in enumerate(vec_hits, start=1):
+            if h.get("role") == "system":
+                continue
             tid = int(h["turn_id"])
             scores[tid] = scores.get(tid, 0.0) + 1.0 / (rrf_k + rank)
             vec_ranks[tid] = rank
@@ -465,12 +503,12 @@ class EpisodeLog:
                 by_tid[tid] = dict(h)
             else:
                 by_tid[tid]["vec_score"] = h.get("vec_score", 0.0)
-                if "scope_key" in h:
+                if h.get("scope_key") and (not by_tid[tid].get("scope_key") or by_tid[tid].get("scope_key") == "global"):
                     by_tid[tid]["scope_key"] = h["scope_key"]
-                if h.get("occurrence_start") is not None:
+                if by_tid[tid].get("occurrence_start") is None and h.get("occurrence_start") is not None:
                     by_tid[tid]["occurrence_start"] = h["occurrence_start"]
 
-        # Deterministic speaker-attribution & temporal-window corroboration boosts
+        # Deterministic speaker-attribution, temporal-window & explicit-preference boosts
         q_low = (query or "").casefold()
         q_wins = (
             [s for s in resolve_temporal_spans(query or "", reference_time) if s.start is not None or s.end is not None]
@@ -482,6 +520,8 @@ class EpisodeLog:
             if sp and sp.casefold() not in _GENERIC_SPEAKERS:
                 if re.search(r"(?<!\w)" + re.escape(sp.casefold()) + r"(?!\w)", q_low):
                     scores[tid] += 0.006
+            if preference_query and row.get("preference_json"):
+                scores[tid] += 0.005
             if q_wins:
                 hit_t = row.get("occurrence_start")
                 if hit_t is None:
@@ -503,7 +543,65 @@ class EpisodeLog:
             row["bm25_rank"] = bm25_ranks.get(tid)
             row["vec_rank"] = vec_ranks.get(tid)
             out.append(row)
+
+        # Length-normalized IDF clause/stem tie-breaker (lifts short-turn LoCoMo/MemBench MRR without penalizing long turns)
+        if len(out) > 1 and query and query.strip():
+            from agentmem_core.reranker import evidence_pair_scores
+
+            docs = [{"plain": strip_step_tags(h.get("text") or "")} for h in out]
+            pairs = evidence_pair_scores(query, docs)
+            rescored: list[tuple[float, int, dict]] = []
+            for idx, (h, (cov, cls)) in enumerate(zip(out, pairs)):
+                words = len(docs[idx]["plain"].split())
+                lnorm = 1.0 / (1.0 + max(0.0, (words - 60.0) / 60.0))
+                bonus = 0.012 * (0.7 * cov + 0.3 * cls) * lnorm
+                h["turn_rrf_score"] = float(h["turn_rrf_score"]) + bonus
+                rescored.append((h["turn_rrf_score"], -idx, h))
+            rescored.sort(key=lambda x: (-x[0], -x[1]))
+            out = [h for _, _, h in rescored]
         return out
+
+    def archive_cold(
+        self,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        before_ts: float | None = None,
+    ) -> dict:
+        """Explicitly export ``raw_turns`` to the ``.jsonl.gz`` cold archive (off the hot write path)."""
+        clauses = ["user_id=?", "agent_id=?", "status != 'deleted'"]
+        params: list = [user_id, agent_id]
+        if session_id is not None:
+            clauses.append("session_id=?")
+            params.append(session_id)
+        if before_ts is not None:
+            clauses.append("event_ts <= ?")
+            params.append(float(before_ts))
+        rows = self.store.conn.execute(
+            f"""SELECT turn_id, user_id, agent_id, session_id, role, text, event_ts, speaker
+                FROM raw_turns
+                WHERE {' AND '.join(clauses)}
+                ORDER BY turn_id ASC""",
+            tuple(params),
+        ).fetchall()
+        exported = 0
+        transcript_ids: list[str] = []
+        for r in rows:
+            rec = self.cold_store.append(
+                user_id=r["user_id"],
+                agent_id=r["agent_id"],
+                session_id=r["session_id"],
+                role=r["role"],
+                text=r["text"],
+                timestamp=float(r["event_ts"]),
+                speaker=r["speaker"],
+                metadata={"turn_id": int(r["turn_id"])},
+            )
+            transcript_ids.append(rec.transcript_id)
+            exported += 1
+        self.cold_store.flush()
+        return {"exported_turns": exported, "transcript_ids": transcript_ids}
 
     def indexed_turn_ids(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> list[int]:
         if session_id is not None:
@@ -527,13 +625,48 @@ class EpisodeLog:
         since_ts: float | None = None,
         until_ts: float | None = None,
     ) -> Iterator[TranscriptRecord]:
-        return self.cold_store.iter_session(
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            since_ts=since_ts,
-            until_ts=until_ts,
+        cold_records = list(
+            self.cold_store.iter_session(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                since_ts=since_ts,
+                until_ts=until_ts,
+            )
         )
+        if cold_records:
+            yield from cold_records
+            return
+        clauses = ["user_id=?", "agent_id=?", "status != 'deleted'"]
+        params: list = [user_id, agent_id]
+        if session_id is not None:
+            clauses.append("session_id=?")
+            params.append(session_id)
+        if since_ts is not None:
+            clauses.append("event_ts >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            clauses.append("event_ts <= ?")
+            params.append(float(until_ts))
+        rows = self.store.conn.execute(
+            f"""SELECT turn_id, user_id, agent_id, session_id, role, text, event_ts, speaker
+                FROM raw_turns
+                WHERE {' AND '.join(clauses)}
+                ORDER BY turn_id ASC""",
+            tuple(params),
+        ).fetchall()
+        for r in rows:
+            yield TranscriptRecord(
+                transcript_id=f"tr_turn_{int(r['turn_id'])}",
+                user_id=r["user_id"],
+                agent_id=r["agent_id"],
+                session_id=r["session_id"],
+                role=r["role"],
+                text=r["text"],
+                timestamp=float(r["event_ts"]),
+                speaker=r["speaker"],
+                metadata={"turn_id": int(r["turn_id"])},
+            )
 
     def stats(self, *, user_id: str = "default", agent_id: str = "default") -> dict:
         cold = self.cold_store.stats(user_id=user_id, agent_id=agent_id) if hasattr(self.cold_store, "stats") else {}

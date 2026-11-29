@@ -1,19 +1,26 @@
-"""Unified four-channel recall + L0 FTS5 rescue + M2 slot supersede, as_of & time-window filtering."""
+"""Raw-First unified recall: raw_turns hybrid RRF + exact/version precision + structured rules/beliefs + M2/M3 moats."""
 from __future__ import annotations
 
+import json
 import math
 import re
+import time
 
-from agentmem_core.core.text import stem_terms
 from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.graph_enum import coverage_first_session_pack, enumerate_entity_graph_candidates
 from agentmem_core.core.plan import QueryPlan, RecallConfig, build_query_plan
 from agentmem_core.core.scopes import ScopeChain, apply_scope_precedence
 from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence
+from agentmem_core.core.text import stem_terms
 from agentmem_core.engine import _compact_evidence, _fit_context
+from agentmem_core.extract import is_greeting
+from agentmem_core.identifiers import compares_versions
+from agentmem_core.router import CASUAL, route_query
 from agentmem_core.storage.base import RecallFilter
+from agentmem_core.storage.chronicle import version_key
 from agentmem_core.textutil import strip_step_tags
+from agentmem_core.versioning import extract_versions, score_version_match
 
 
 def _recency_weight(ts: float | None, reference_time: float | None, half_life_days: float = 90.0) -> float:
@@ -200,23 +207,47 @@ def _make_raw_turn_candidate(
     speaker = hit.get("speaker") or role
     occ = float(hit["occurrence_start"]) if hit.get("occurrence_start") is not None else resolve_relative_occurrence(raw_text, mention_ts)
     epistemic = "experience" if role in {"assistant", "tool"} else "world"
+    pref_raw = hit.get("preference_json")
+    pref_obj = None
+    if pref_raw:
+        if isinstance(pref_raw, dict):
+            pref_obj = pref_raw
+        else:
+            try:
+                pref_obj = json.loads(pref_raw)
+            except Exception:
+                pref_obj = None
+    status = str(hit.get("status") or "active")
+    is_taboo_flag = bool(hit.get("is_taboo"))
+    is_constraint_flag = bool(hit.get("is_constraint"))
+    kind = "preference" if pref_obj is not None else ("experience" if epistemic == "experience" else "world")
     cand = {
         "id": f"turn:{tid}",
         "turn_id": tid,
         "is_raw_turn": True,
-        "kind": "raw_turn",
+        "kind": kind,
         "memory_type": "raw_turn",
         "epistemic_scope": epistemic,
         "user_id": user_id,
         "agent_id": agent_id,
         "session_id": str(hit.get("session_id") or "default"),
         "scope_key": str(hit.get("scope_key") or (f"user:{user_id}" if user_id else "global")),
+        "override_key": str(hit.get("override_key") or ""),
         "role": role,
         "speaker": speaker,
         "plain": raw_text,
         "text": raw_text,
-        "status": "active",
+        "status": status,
+        "valid_from": hit.get("valid_from"),
+        "valid_until": hit.get("valid_until"),
+        "expires_at": hit.get("expires_at"),
         "is_stale": 0,
+        "is_taboo": is_taboo_flag,
+        "is_constraint": is_constraint_flag,
+        "explicit_preference": pref_obj,
+        "slot_key": hit.get("slot_key"),
+        "slot_value": hit.get("slot_value"),
+        "superseded_by": hit.get("superseded_by"),
         "event_time_start": event_ts,
         "event_time": event_ts,
         "ingest_time": ingest_ts,
@@ -240,10 +271,139 @@ def _make_raw_turn_candidate(
         "exact_ident_hit": False,
         "version_mismatch": False,
         "episode_fts_hit": True,
+        "zone": "INNER",
     }
     if packing_mode == "token_budget":
         cand = _compact_evidence(query, cand)
     return cand
+
+
+def _search_raw_turns_exact_and_versions(
+    store,
+    qplan: QueryPlan,
+    *,
+    user_id: str,
+    agent_id: str,
+    session_id: str | None,
+    as_of: float | None,
+    packing_mode: str,
+    top_n: int = 24,
+) -> tuple[list[dict], str | None]:
+    """Precision-gated exact identifier & 8-type version retrieval directly over ``raw_turns``."""
+    include_sup = not qplan.exclude_superseded
+    candidates_by_tid: dict[int, dict] = {}
+    empty_reason: str | None = None
+
+    if qplan.versions:
+        ver_keys: set[str] = set()
+        for v in qplan.versions:
+            ver_keys.add(version_key(v.numeric_tuple[: min(2, v.precision_depth)]))
+            ver_keys.add("version-range:" + v.product_family)
+        raw_hits = store.search_turn_identifiers(
+            ver_keys,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_sup,
+            ident_types=("version_precision",),
+            top_n=top_n * 2,
+        )
+        is_compare = compares_versions(qplan.query)
+        for row in raw_hits:
+            if as_of is not None:
+                if row.get("valid_from") is not None and float(row["valid_from"]) > float(as_of):
+                    continue
+                if row.get("expires_at") is not None and float(row["expires_at"]) <= float(as_of):
+                    continue
+            clean = strip_step_tags(row.get("text") or "")
+            f_vers = extract_versions(clean)
+            if not f_vers:
+                continue
+            best_conf = 0.0
+            best_grade = ""
+            best_pre = False
+            conflict = False
+            for qv in qplan.versions:
+                q_best = 0.0
+                for fv in f_vers:
+                    m = score_version_match(qv, fv)
+                    if m.confidence > q_best:
+                        q_best = float(m.confidence)
+                        best_grade = m.match_type
+                        best_pre = bool(fv.prerelease)
+                if q_best <= 0.0:
+                    conflict = True
+                best_conf = max(best_conf, q_best)
+            if not is_compare and not qplan.is_historical and (conflict or best_conf <= 0.0):
+                continue
+            cand = _make_raw_turn_candidate(
+                row,
+                user_id=user_id,
+                agent_id=agent_id,
+                query=qplan.query,
+                packing_mode=packing_mode,
+            )
+            cand["version_confidence"] = best_conf
+            cand["version_grade"] = best_grade
+            cand["version_prerelease"] = best_pre
+            cand["exact_ident_hit"] = best_conf > 0.0
+            cand["exact_hit_ratio"] = 1.0 if best_conf > 0.0 else 0.0
+            cand["ce_score"] = max(0.55, best_conf)
+            cand["final_score"] = max(0.55, best_conf)
+            candidates_by_tid[int(row["turn_id"])] = cand
+        if not candidates_by_tid and not qplan.is_historical and not is_compare:
+            empty_reason = "no_exact_version"
+
+    non_ver_idents = [item for item in qplan.identifiers if item.ident_type != "version"]
+    if non_ver_idents and empty_reason is None:
+        ident_norms = [item.ident_norm for item in non_ver_idents]
+        raw_hits = store.search_turn_identifiers(
+            ident_norms,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_sup,
+            top_n=top_n,
+        )
+        for row in raw_hits:
+            if as_of is not None:
+                if row.get("valid_from") is not None and float(row["valid_from"]) > float(as_of):
+                    continue
+                if row.get("expires_at") is not None and float(row["expires_at"]) <= float(as_of):
+                    continue
+            tid = int(row["turn_id"])
+            ratio = min(1.0, float(row.get("exact_ident_hit", 1)) / max(1, len(non_ver_idents)))
+            if tid in candidates_by_tid:
+                candidates_by_tid[tid]["exact_ident_hit"] = True
+                candidates_by_tid[tid]["exact_hit_ratio"] = max(candidates_by_tid[tid]["exact_hit_ratio"], ratio)
+                candidates_by_tid[tid]["final_score"] += 0.35 * ratio
+            else:
+                cand = _make_raw_turn_candidate(
+                    row,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    query=qplan.query,
+                    packing_mode=packing_mode,
+                )
+                cand["exact_ident_hit"] = True
+                cand["exact_hit_ratio"] = ratio
+                cand["ce_score"] = 0.75 + 0.20 * ratio
+                cand["final_score"] = 0.75 + 0.35 * ratio
+                candidates_by_tid[tid] = cand
+        if not candidates_by_tid:
+            empty_reason = "no_exact_identifier"
+
+    ordered = sorted(
+        candidates_by_tid.values(),
+        key=lambda f: (
+            -float(f.get("version_confidence", 0.0)),
+            bool(f.get("version_prerelease")) if f.get("version_grade") == "CONTAINED_SPECIFIC" else False,
+            -float(f.get("exact_hit_ratio", 0.0)),
+            -float(f.get("final_score", 0.0)),
+            -int(f.get("turn_id", 0)),
+        ),
+    )
+    return ordered[:top_n], empty_reason
 
 
 def unified_recall(
@@ -268,43 +428,141 @@ def unified_recall(
     plan: QueryPlan | None = None,
     _trace: list[dict] | None = None,
 ) -> dict:
-    """Execute unified recall with first-class parallel raw_turns hybrid RRF + M2 supersede & temporal filtering."""
+    """Execute Raw-First unified recall: raw_turns hybrid RRF + exact/version + structured rules/beliefs."""
+    t_start = time.perf_counter()
     cfg = config or RecallConfig()
     qplan = plan or build_query_plan(query, reference_time=reference_time, config=cfg)
     scope = (user_id, agent_id, session_id)
     effective_top_k = top_k if top_k is not None else (35 if packing_mode == "token_budget" or mode == "reconstructive" else 10)
     effective_packing = packing_mode or ("token_budget" if top_k is None else "top_k")
+    eff_as_of = None if qplan.is_historical else reference_time
 
-    # 1. Core recall (vector + fact BM25 + entity graph + exact/version)
+    # 0. Fast casual greeting bypass (0 LLM, <0.05ms)
+    if (
+        filters is None
+        and getattr(engine, "enable_casual_bypass", True)
+        and is_greeting(query)
+        and not qplan.identifiers
+        and not qplan.versions
+        and route_query(query, ()) == CASUAL
+    ):
+        return {
+            "route": CASUAL,
+            "hits": [],
+            "ranked": [],
+            "outer": [],
+            "inner": [],
+            "belt": [],
+            "drilldown_turns": [],
+            "temporal_intent": vars(qplan.temporal),
+            "gate_stats": {"candidate_count": 0, "max_ce_score": 0.0, "tau_abs": 0.12, "empty_reason": "casual", "bipolar_enabled": cfg.enable_bipolar},
+            "matched_entities": [],
+            "packing_mode": effective_packing,
+            "epistemic_scopes": None,
+            "validity_as_of": eff_as_of,
+            "empty_retrieval": True,
+            "empty_recall": True,
+            "parsed_query": qplan.parsed,
+            "context": "",
+            "retrieval_ms": (time.perf_counter() - t_start) * 1000.0,
+            "scope": {"user_id": user_id, "agent_id": agent_id, "session_id": session_id},
+            "query_plan": qplan,
+            "episode_fallback_turns": [],
+        }
+
+    # 1. Check whether structured facts/rules/beliefs exist for this scope (O(1) indexed probe!)
+    has_structured = engine.store.has_structured_facts(user_id=user_id, agent_id=agent_id)
     trace_arg = {"_trace": _trace} if _trace is not None else {}
-    result = engine.retrieve(
-        query,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        token_budget=token_budget,
-        read_only=True,
-        mutate_stats=False,
-        mode=mode if cfg.enable_entity_graph else "single_query",
-        filters=filters,
-        include_cold=include_cold or qplan.is_historical,
-        top_k=top_k,
-        timestamp=reference_time,
-        reference_time=reference_time,
-        packing_mode=effective_packing,
-        enable_bipolar=cfg.enable_bipolar,
-        **trace_arg,
-    )
 
-    # Preserve strict precision gate for exact identifiers & versions and casual zero-recall turns
-    empty_reason = (result.get("gate_stats") or {}).get("empty_reason")
-    strict_exact_empty = empty_reason in {"no_exact_version", "no_exact_identifier"}
-    if strict_exact_empty or result.get("route") == "CASUAL":
-        return {**result, "query_plan": qplan, "episode_fallback_turns": []}
+    if has_structured:
+        result = engine.retrieve(
+            query,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            token_budget=token_budget,
+            read_only=True,
+            mutate_stats=False,
+            mode=mode if cfg.enable_entity_graph else "single_query",
+            filters=filters,
+            include_cold=include_cold or qplan.is_historical,
+            top_k=top_k,
+            timestamp=reference_time,
+            reference_time=reference_time,
+            packing_mode=effective_packing,
+            enable_bipolar=cfg.enable_bipolar,
+            **trace_arg,
+        )
+        if result.get("route") == CASUAL:
+            # Structured-fact router may say CASUAL simply because entities live in Raw-First raw_turns.
+            # Real greetings were already short-circuited at Step 0; continue to raw_turns hybrid RRF.
+            result = {**result, "route": "TASK_RAW_FIRST", "ranked": []}
+    else:
+        parsed_q = dict(qplan.parsed)
+        if qplan.is_historical:
+            parsed_q["query_type"] = "TIME_TRAVEL"
+        result = {
+            "route": "TASK_RAW_FIRST",
+            "hits": [],
+            "ranked": [],
+            "outer": [],
+            "inner": [],
+            "belt": [],
+            "drilldown_turns": [],
+            "temporal_intent": vars(qplan.temporal),
+            "gate_stats": {"candidate_count": 0, "max_ce_score": 0.0, "tau_abs": 0.12, "empty_reason": None, "bipolar_enabled": cfg.enable_bipolar},
+            "matched_entities": [],
+            "packing_mode": effective_packing,
+            "epistemic_scopes": filters.scopes if filters is not None else None,
+            "validity_as_of": eff_as_of,
+            "empty_retrieval": True,
+            "empty_recall": True,
+            "parsed_query": parsed_q,
+            "context": "",
+            "retrieval_ms": 0.0,
+            "scope": {"user_id": user_id, "agent_id": agent_id, "session_id": session_id},
+        }
 
     ranked = list(result.get("ranked") or ())
 
-    # Pre-fetch slot-level supersede sets so both core facts & raw_turns RRF respect active updates
+    # 1b. Exact Identifier & 8-Type Version Precision Channel over raw_turns (+ structured facts)
+    if qplan.identifiers or qplan.versions:
+        raw_exact, raw_empty_reason = _search_raw_turns_exact_and_versions(
+            engine.store,
+            qplan,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            as_of=eff_as_of,
+            packing_mode=effective_packing,
+            top_n=max(effective_top_k, 24),
+        )
+        if raw_exact:
+            seen_ids = {f["id"] for f in ranked}
+            for item in raw_exact:
+                if item["id"] not in seen_ids:
+                    ranked.append(item)
+                    seen_ids.add(item["id"])
+            ranked.sort(
+                key=lambda f: (
+                    -float(f.get("version_confidence", 0.0)),
+                    -float(f.get("exact_hit_ratio", 0.0)),
+                    -float(f.get("final_score", 0.0)),
+                )
+            )
+            result["gate_stats"] = {**(result.get("gate_stats") or {}), "empty_reason": None}
+        elif not ranked:
+            empty_reason = (result.get("gate_stats") or {}).get("empty_reason") or raw_empty_reason
+            if empty_reason in {"no_exact_version", "no_exact_identifier"}:
+                result["gate_stats"] = {**(result.get("gate_stats") or {}), "empty_reason": empty_reason}
+                return {**result, "ranked": [], "empty_recall": True, "query_plan": qplan, "episode_fallback_turns": []}
+
+    # Preserve strict precision gate when exact/version failed across both layers
+    empty_reason = (result.get("gate_stats") or {}).get("empty_reason")
+    if empty_reason in {"no_exact_version", "no_exact_identifier"}:
+        return {**result, "query_plan": qplan, "episode_fallback_turns": []}
+
+    # Pre-fetch slot-level supersede sets so both structured rules/facts & raw_turns respect active updates
     superseded_ids: set[str] = set()
     superseding_ids: set[str] = set()
     if cfg.enable_slot_supersede and supersede is not None:
@@ -321,6 +579,9 @@ def unified_recall(
             agent_id=agent_id,
             session_id=session_id,
             reference_time=reference_time,
+            include_superseded=not qplan.exclude_superseded,
+            as_of=eff_as_of,
+            preference_query=bool(qplan.parsed.get("preference_query")),
             top_n=50,
             rrf_k=60,
         )
@@ -328,183 +589,222 @@ def unified_recall(
             turn_ids = [int(h["turn_id"]) for h in ep_hits]
             if _trace is not None:
                 _trace.append({"episode_fts_turn_ids": turn_ids})
-            active_t2f = engine.store.facts_for_turn_ids(
-                turn_ids,
-                user_id=user_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                include_superseded=not qplan.exclude_superseded,
-                include_cold=include_cold or qplan.is_historical,
-            )
+
+            active_t2f: dict[int, list[str]] = {}
             superseded_turn_ids: set[int] = set()
-            if qplan.exclude_superseded:
-                all_t2f = engine.store.facts_for_turn_ids(
+            if has_structured:
+                active_t2f = engine.store.facts_for_turn_ids(
                     turn_ids,
                     user_id=user_id,
                     agent_id=agent_id,
                     session_id=session_id,
-                    include_superseded=True,
-                    include_cold=True,
+                    include_superseded=not qplan.exclude_superseded,
+                    include_cold=include_cold or qplan.is_historical,
                 )
-                for tid, all_fids in all_t2f.items():
-                    if not all_fids:
-                        continue
-                    live_fids = [fid for fid in active_t2f.get(tid, ()) if fid not in superseded_ids]
-                    if not live_fids:
+                if qplan.exclude_superseded:
+                    all_t2f = engine.store.facts_for_turn_ids(
+                        turn_ids,
+                        user_id=user_id,
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        include_superseded=True,
+                        include_cold=True,
+                    )
+                    for tid, all_fids in all_t2f.items():
+                        if not all_fids:
+                            continue
+                        live_fids = [fid for fid in active_t2f.get(tid, ()) if fid not in superseded_ids]
+                        if not live_fids:
+                            superseded_turn_ids.add(tid)
+
+            if qplan.exclude_superseded:
+                for hit in ep_hits:
+                    tid = int(hit["turn_id"])
+                    if hit.get("status") == "superseded" or f"turn:{tid}" in superseded_ids:
                         superseded_turn_ids.add(tid)
 
-            # Separate pinned core items (exact/version/taboo/high-attention) from normal RRF-fused pool
-            pinned_core: list[dict] = []
-            normal_core: list[dict] = []
-            pinned_turn_ids: set[int] = set()
-            for item in ranked:
-                if _is_pinned(item):
-                    pinned_core.append(dict(item))
-                    for tid in item.get("source_turn_ids") or ():
-                        pinned_turn_ids.add(int(tid))
-                else:
-                    normal_core.append(dict(item))
-
-            rrf_k = 60.0
-            w_core = 0.35
-            w_core_distilled = 1.05
-            w_turn = 1.0
-            q_stems = stem_terms(query)
-
-            fused_scores: dict[str, float] = {}
-            orig_order: dict[str, int] = {}
-            items_by_id: dict[str, dict] = {}
-            tid_to_core_id: dict[int, str] = {}
-
-            for core_rank, fact in enumerate(normal_core, start=1):
-                fid = fact["id"]
-                items_by_id[fid] = fact
-                is_distilled = (
-                    fact.get("memory_type") in {"procedural", "observation"}
-                    or fact.get("kind") in {"rule", "belief"}
-                    or bool(fact.get("preference_priority"))
-                )
-                wc = w_core_distilled if is_distilled else w_core
-                fused_scores[fid] = wc / (rrf_k + core_rank)
-                orig_order[fid] = core_rank
-                for tid in fact.get("source_turn_ids") or ():
-                    itid = int(tid)
-                    if itid not in tid_to_core_id:
-                        tid_to_core_id[itid] = fid
-
-            # Batch-hydrate active facts for raw_turns hits not already in core_ranked
-            missing_fids: list[str] = []
-            seen_missing: set[str] = set()
-            for hit in ep_hits:
-                tid = int(hit["turn_id"])
-                if tid in superseded_turn_ids or tid in pinned_turn_ids or tid in tid_to_core_id:
-                    continue
-                for fid in active_t2f.get(tid, ()):
-                    if fid not in items_by_id and fid not in superseded_ids and fid not in seen_missing:
-                        seen_missing.add(fid)
-                        missing_fids.append(fid)
-
-            hydrated_by_id: dict[str, dict] = {}
-            if missing_fids:
-                for row in engine.store.facts_by_ids(missing_fids, scope=scope):
-                    if qplan.exclude_superseded and (row.get("status") != "active" or row["id"] in superseded_ids):
+            # Fast zero-overhead path when no structured facts/rules exist in this scope
+            if not ranked and not active_t2f:
+                raw_ranked: list[dict] = []
+                for idx, hit in enumerate(ep_hits):
+                    tid = int(hit["turn_id"])
+                    if tid in superseded_turn_ids:
                         continue
-                    h = dict(row)
-                    if effective_packing == "token_budget":
-                        h = _compact_evidence(query, h)
-                    h.setdefault("ce_score", 0.35)
-                    h.setdefault("final_score", 0.0)
-                    h.setdefault("rrf_norm", 0.0)
-                    h.setdefault("exact_hit_ratio", 0.0)
-                    h.setdefault("exact_ident_hit", False)
-                    h.setdefault("version_mismatch", False)
-                    hydrated_by_id[h["id"]] = h
-
-            next_order = len(normal_core) + 1
-            for hit in ep_hits:
-                tid = int(hit["turn_id"])
-                if tid in superseded_turn_ids:
-                    continue
-                t_score = w_turn * float(hit.get("turn_rrf_score") or 0.0)
-                if tid in pinned_turn_ids:
-                    for p in pinned_core:
-                        if tid in (p.get("source_turn_ids") or ()):
-                            p["episode_fts_hit"] = True
-                    continue
-
-                raw_clean = strip_step_tags(hit.get("text") or "").strip()
-                raw_overlap = len(q_stems & stem_terms(raw_clean)) if q_stems else 0
-
-                if tid in tid_to_core_id:
-                    cid = tid_to_core_id[tid]
-                    fused_scores[cid] = fused_scores.get(cid, 0.0) + t_score
-                    target = items_by_id[cid]
-                    target["episode_fts_hit"] = True
-                    target["turn_rrf_score"] = float(hit.get("turn_rrf_score") or 0.0)
-                    # If extraction dropped query-matching details from a regular fact, recover verbatim text
-                    if (
-                        raw_clean
-                        and target.get("memory_type") == "fact"
-                        and raw_overlap > len(q_stems & stem_terms(target.get("plain") or target.get("text") or ""))
-                    ):
-                        target["plain"] = raw_clean
-                        target["text"] = _compact_evidence(query, {**target, "text": raw_clean})["text"] if effective_packing == "token_budget" else raw_clean
-                    continue
-
-                # Check if an active hydrated fact for this turn preserves the full query evidence
-                live_fids = [fid for fid in active_t2f.get(tid, ()) if fid in hydrated_by_id]
-                best_fact = None
-                best_fact_overlap = -1
-                for fid in live_fids:
-                    cand_f = hydrated_by_id[fid]
-                    ov = len(q_stems & stem_terms(cand_f.get("plain") or cand_f.get("text") or "")) if q_stems else 0
-                    if ov > best_fact_overlap:
-                        best_fact_overlap = ov
-                        best_fact = cand_f
-
-                if best_fact is not None and best_fact_overlap >= raw_overlap:
-                    fid = best_fact["id"]
-                    if fid not in items_by_id:
-                        best_fact["episode_fts_hit"] = True
-                        best_fact["turn_rrf_score"] = float(hit.get("turn_rrf_score") or 0.0)
-                        items_by_id[fid] = best_fact
-                        fused_scores[fid] = t_score
-                        orig_order[fid] = next_order
-                        next_order += 1
-                    else:
-                        fused_scores[fid] = max(fused_scores[fid], fused_scores.get(fid, 0.0) + 0.5 * t_score)
-                else:
-                    raw_cand = _make_raw_turn_candidate(
+                    cand = _make_raw_turn_candidate(
                         hit,
                         user_id=user_id,
                         agent_id=agent_id,
                         query=query,
-                        packing_mode=effective_packing,
+                        packing_mode=effective_packing if idx < 25 else "top_k",
                     )
-                    if best_fact is not None:
-                        if best_fact.get("occurrence_start") is not None and raw_cand.get("occurrence_start") is None:
-                            raw_cand["occurrence_start"] = best_fact["occurrence_start"]
-                            raw_cand["occurrence_end"] = best_fact.get("occurrence_end")
-                    cid = raw_cand["id"]
-                    if cid not in items_by_id:
-                        items_by_id[cid] = raw_cand
-                        fused_scores[cid] = t_score
-                        orig_order[cid] = next_order
-                        next_order += 1
-
-            sorted_ids = sorted(items_by_id.keys(), key=lambda cid: (-fused_scores[cid], orig_order[cid]))
-            fused_normal: list[dict] = []
-            for cid in sorted_ids:
-                item = items_by_id[cid]
-                item["final_score"] = max(float(item.get("final_score") or 0.0), fused_scores[cid])
-                item["fused_rrf_score"] = fused_scores[cid]
-                fused_normal.append(item)
-
-            ranked = [*pinned_core, *fused_normal]
-            if effective_packing == "top_k":
-                ranked = ranked[:effective_top_k]
+                    cand["fused_rrf_score"] = float(hit.get("turn_rrf_score") or 0.0)
+                    raw_ranked.append(cand)
+                ranked = raw_ranked
+                if effective_packing == "top_k":
+                    ranked = ranked[:effective_top_k]
+                else:
+                    ranked = _fit_context(ranked, max(effective_top_k, 50), token_budget)
             else:
-                ranked = _fit_context(ranked, max(effective_top_k, 50), token_budget)
+                # Fuse structured rules/beliefs/facts with first-class raw_turns hybrid RRF
+                pinned_core: list[dict] = []
+                normal_core: list[dict] = []
+                pinned_turn_ids: set[int] = set()
+                for item in ranked:
+                    if _is_pinned(item):
+                        pinned_core.append(dict(item))
+                        for tid in item.get("source_turn_ids") or ():
+                            pinned_turn_ids.add(int(tid))
+                    else:
+                        normal_core.append(dict(item))
+
+                rrf_k = 60.0
+                w_core = 0.35
+                w_core_distilled = 1.65
+                w_turn = 1.0
+                q_stems = stem_terms(query)
+
+                fused_scores: dict[str, float] = {}
+                orig_order: dict[str, int] = {}
+                items_by_id: dict[str, dict] = {}
+                tid_to_core_id: dict[int, str] = {}
+
+                for core_rank, fact in enumerate(normal_core, start=1):
+                    fid = fact["id"]
+                    items_by_id[fid] = fact
+                    is_distilled = (
+                        fact.get("memory_type") in {"procedural", "observation"}
+                        or fact.get("kind") in {"rule", "belief"}
+                        or fact.get("epistemic_scope") == "opinion"
+                        or bool(fact.get("preference_priority"))
+                    )
+                    ce_val = float(fact.get("ce_score") or 0.0)
+                    if is_distilled:
+                        # Scale distilled belief/rule weight by calibrated relevance so low-relevance
+                        # distilled rows never crowd out top Raw-First turns when facts table is sparse
+                        wc = w_core_distilled * min(1.0, max(0.15, ce_val / 0.35))
+                    else:
+                        wc = w_core
+                    fused_scores[fid] = wc / (rrf_k + core_rank)
+                    orig_order[fid] = core_rank
+                    # Distilled multi-turn beliefs/rules stand on their own; don't shadow underlying raw turns
+                    if not is_distilled:
+                        for tid in fact.get("source_turn_ids") or ():
+                            itid = int(tid)
+                            if itid not in tid_to_core_id:
+                                tid_to_core_id[itid] = fid
+
+                missing_fids: list[str] = []
+                seen_missing: set[str] = set()
+                for hit in ep_hits:
+                    tid = int(hit["turn_id"])
+                    if tid in superseded_turn_ids or tid in pinned_turn_ids or tid in tid_to_core_id:
+                        continue
+                    for fid in active_t2f.get(tid, ()):
+                        if fid not in items_by_id and fid not in superseded_ids and fid not in seen_missing:
+                            seen_missing.add(fid)
+                            missing_fids.append(fid)
+
+                hydrated_by_id: dict[str, dict] = {}
+                if missing_fids:
+                    for row in engine.store.facts_by_ids(missing_fids, scope=scope):
+                        if qplan.exclude_superseded and (row.get("status") != "active" or row["id"] in superseded_ids):
+                            continue
+                        if row.get("memory_type") in {"procedural", "observation"} or row.get("epistemic_scope") == "opinion":
+                            continue
+                        h = dict(row)
+                        if effective_packing == "token_budget":
+                            h = _compact_evidence(query, h)
+                        h.setdefault("ce_score", 0.35)
+                        h.setdefault("final_score", 0.0)
+                        h.setdefault("rrf_norm", 0.0)
+                        h.setdefault("exact_hit_ratio", 0.0)
+                        h.setdefault("exact_ident_hit", False)
+                        h.setdefault("version_mismatch", False)
+                        hydrated_by_id[h["id"]] = h
+
+                next_order = len(normal_core) + 1
+                for hit in ep_hits:
+                    tid = int(hit["turn_id"])
+                    if tid in superseded_turn_ids:
+                        continue
+                    t_score = w_turn * float(hit.get("turn_rrf_score") or 0.0)
+                    if tid in pinned_turn_ids:
+                        for p in pinned_core:
+                            if tid in (p.get("source_turn_ids") or ()):
+                                p["episode_fts_hit"] = True
+                        continue
+
+                    raw_clean = strip_step_tags(hit.get("text") or "").strip()
+                    raw_overlap = len(q_stems & stem_terms(raw_clean)) if q_stems else 0
+
+                    if tid in tid_to_core_id:
+                        cid = tid_to_core_id[tid]
+                        fused_scores[cid] = fused_scores.get(cid, 0.0) + t_score
+                        target = items_by_id[cid]
+                        target["episode_fts_hit"] = True
+                        target["turn_rrf_score"] = float(hit.get("turn_rrf_score") or 0.0)
+                        if (
+                            raw_clean
+                            and target.get("memory_type") == "fact"
+                            and raw_overlap > len(q_stems & stem_terms(target.get("plain") or target.get("text") or ""))
+                        ):
+                            target["plain"] = raw_clean
+                            target["text"] = _compact_evidence(query, {**target, "text": raw_clean})["text"] if effective_packing == "token_budget" else raw_clean
+                        continue
+
+                    live_fids = [fid for fid in active_t2f.get(tid, ()) if fid in hydrated_by_id]
+                    best_fact = None
+                    best_fact_overlap = -1
+                    for fid in live_fids:
+                        cand_f = hydrated_by_id[fid]
+                        ov = len(q_stems & stem_terms(cand_f.get("plain") or cand_f.get("text") or "")) if q_stems else 0
+                        if ov > best_fact_overlap:
+                            best_fact_overlap = ov
+                            best_fact = cand_f
+
+                    if best_fact is not None and best_fact_overlap >= raw_overlap:
+                        fid = best_fact["id"]
+                        if fid not in items_by_id:
+                            best_fact["episode_fts_hit"] = True
+                            best_fact["turn_rrf_score"] = float(hit.get("turn_rrf_score") or 0.0)
+                            items_by_id[fid] = best_fact
+                            fused_scores[fid] = t_score
+                            orig_order[fid] = next_order
+                            next_order += 1
+                        else:
+                            fused_scores[fid] = max(fused_scores[fid], fused_scores.get(fid, 0.0) + 0.5 * t_score)
+                    else:
+                        raw_cand = _make_raw_turn_candidate(
+                            hit,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            query=query,
+                            packing_mode=effective_packing,
+                        )
+                        if best_fact is not None:
+                            if best_fact.get("occurrence_start") is not None and raw_cand.get("occurrence_start") is None:
+                                raw_cand["occurrence_start"] = best_fact["occurrence_start"]
+                                raw_cand["occurrence_end"] = best_fact.get("occurrence_end")
+                        cid = raw_cand["id"]
+                        if cid not in items_by_id:
+                            items_by_id[cid] = raw_cand
+                            fused_scores[cid] = t_score
+                            orig_order[cid] = next_order
+                            next_order += 1
+
+                sorted_ids = sorted(items_by_id.keys(), key=lambda cid: (-fused_scores[cid], orig_order[cid]))
+                fused_normal: list[dict] = []
+                for cid in sorted_ids:
+                    item = items_by_id[cid]
+                    item["final_score"] = max(float(item.get("final_score") or 0.0), fused_scores[cid])
+                    item["fused_rrf_score"] = fused_scores[cid]
+                    fused_normal.append(item)
+
+                ranked = [*pinned_core, *fused_normal]
+                if effective_packing == "top_k":
+                    ranked = ranked[:effective_top_k]
+                else:
+                    ranked = _fit_context(ranked, max(effective_top_k, 50), token_budget)
 
     # 3. M2 Query-Time `explicit_as_of` Filter (point-in-time historical view)
     if qplan.explicit_as_of is not None:
@@ -638,7 +938,9 @@ def unified_recall(
     return {
         **result,
         "ranked": ranked,
+        "empty_retrieval": not ranked,
         "empty_recall": not ranked and not episode_fallback_turns,
+        "retrieval_ms": (time.perf_counter() - t_start) * 1000.0,
         "query_plan": qplan,
         "scope_chain": eff_scope_chain.as_list() if eff_scope_chain is not None else None,
         "scope_overridden": [

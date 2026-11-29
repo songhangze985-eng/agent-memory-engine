@@ -53,22 +53,32 @@ def _fact_label(fact):
 
 
 def _excerpt(text, query_terms, budget):
-    matches = list(re.finditer(r"\S+", text))
     if estimate_tokens(text) <= budget:
         return text
-    if not matches or budget < 1:
+    if not text or budget < 1:
         return ""
-    pivot = max(matches, key=lambda match: len(query_terms & competition_terms(match[0]))).start()
-    low, high = 0, len(text)
-    while low < high:
-        width = (low + high + 1) // 2
+    pivot = 0
+    if query_terms:
+        low = text.casefold()
+        best_pos = None
+        for term in query_terms:
+            if len(term) < 2:
+                continue
+            pos = low.find(term)
+            if pos != -1 and (best_pos is None or pos < best_pos):
+                best_pos = pos
+        if best_pos is not None:
+            pivot = best_pos
+    low_w, high_w = 0, len(text)
+    while low_w < high_w:
+        width = (low_w + high_w + 1) // 2
         start = max(0, min(len(text) - width, pivot - width // 3))
         if estimate_tokens(text[start:start + width]) <= budget:
-            low = width
+            low_w = width
         else:
-            high = width - 1
-    start = max(0, min(len(text) - low, pivot - low // 3))
-    return text[start:start + low].strip()
+            high_w = width - 1
+    start = max(0, min(len(text) - low_w, pivot - low_w // 3))
+    return text[start:start + low_w].strip()
 
 
 def _task_and_session(result, workspace, recent, budget, query):

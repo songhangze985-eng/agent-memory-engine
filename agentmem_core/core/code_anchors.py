@@ -223,7 +223,7 @@ class CodeAnchorManager:
         self.store.conn.execute(
             """CREATE TABLE IF NOT EXISTS fact_code_anchors (
                 anchor_id TEXT PRIMARY KEY,
-                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                fact_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,
                 scope_key TEXT NOT NULL DEFAULT 'global',

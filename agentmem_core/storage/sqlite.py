@@ -107,11 +107,14 @@ CREATE TRIGGER IF NOT EXISTS remove_anchor_fts AFTER DELETE ON facts BEGIN
   DELETE FROM facts_anchor_fts WHERE rowid=old.rowid;
 END;
 CREATE TABLE IF NOT EXISTS exact_identifiers (
-  memory_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE, ident TEXT NOT NULL,
+  memory_id TEXT NOT NULL, ident TEXT NOT NULL,
   ident_norm TEXT NOT NULL, ident_type TEXT NOT NULL, UNIQUE(memory_id,ident_norm)
 );
 CREATE INDEX IF NOT EXISTS idx_exact_ident_norm ON exact_identifiers(ident_norm);
 CREATE INDEX IF NOT EXISTS idx_exact_ident_mem ON exact_identifiers(memory_id);
+CREATE TRIGGER IF NOT EXISTS remove_exact_ident_on_fact_delete AFTER DELETE ON facts BEGIN
+  DELETE FROM exact_identifiers WHERE memory_id=old.id;
+END;
 CREATE TRIGGER IF NOT EXISTS remove_cold_fact_fts AFTER DELETE ON facts BEGIN
   DELETE FROM facts_cold_fts WHERE rowid=old.rowid;
 END;
@@ -268,6 +271,34 @@ class SQLiteStore(Chronicle, WorkspaceStore):
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_validity ON facts(user_id,agent_id,event_time_start,expires_at)")
             self.migrate_workspace()
             self.migrate_allergy_slots()
+            self._migrate_raw_first_turns()
+
+    def _migrate_raw_first_turns(self):
+        existing = {row[1] for row in self.conn.execute("PRAGMA table_info(raw_turns)")}
+        raw_first_cols = (
+            ("scope_key", "TEXT NOT NULL DEFAULT 'global'"),
+            ("override_key", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("valid_from", "REAL"),
+            ("valid_until", "REAL"),
+            ("expires_at", "REAL"),
+            ("occurrence_start", "REAL"),
+            ("slot_key", "TEXT"),
+            ("slot_value", "TEXT"),
+            ("superseded_by", "INTEGER"),
+            ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("idempotency_key", "TEXT"),
+            ("is_taboo", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_constraint", "INTEGER NOT NULL DEFAULT 0"),
+            ("preference_json", "TEXT"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        )
+        for name, definition in raw_first_cols:
+            if name not in existing:
+                self.conn.execute(f"ALTER TABLE raw_turns ADD COLUMN {name} {definition}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_hash ON raw_turns(user_id,agent_id,session_id,content_hash)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_idem ON raw_turns(user_id,agent_id,idempotency_key)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_slot ON raw_turns(user_id,agent_id,slot_key,status)")
 
     def health_check(self):
         return {"ok": self.conn.execute("SELECT 1").fetchone()[0] == 1, "backend": "sqlite",
@@ -337,6 +368,150 @@ class SQLiteStore(Chronicle, WorkspaceStore):
                                  SET value=CAST(meta.value AS INTEGER)+CAST(excluded.value AS INTEGER)""",
                               (_history_key(scope), str(tokens)))
             return cursor.lastrowid
+
+    def append_raw_turn(
+        self,
+        text,
+        timestamp=None,
+        *,
+        event_ts=None,
+        ingest_ts=None,
+        scope=DEFAULT_SCOPE,
+        role="user",
+        speaker=None,
+        mention_time=None,
+        scope_key="global",
+        override_key="",
+        valid_from=None,
+        expires_at=None,
+        occurrence_start=None,
+        slot_key=None,
+        slot_value=None,
+        content_hash_val="",
+        idempotency_key=None,
+        is_taboo_flag=0,
+        is_constraint_flag=0,
+        preference_json=None,
+        metadata_json="{}",
+        fts_source=None,
+    ) -> int:
+        """Fast Raw-First single-pass turn insert into ``raw_turns`` + ``raw_turns_fts``."""
+        stamp = time.time() if timestamp is None else float(timestamp)
+        steps = step_ids_in(text)
+        tokens = estimate_tokens(text)
+        eff_event = stamp if event_ts is None else float(event_ts)
+        eff_ingest = stamp if ingest_ts is None else float(ingest_ts)
+        eff_mention = eff_event if mention_time is None else float(mention_time)
+        fts_toks = tokenize_for_fts(fts_source if fts_source is not None else (text or ""))
+        cursor = self.conn.execute(
+            """INSERT INTO raw_turns(
+                   user_id, agent_id, session_id, role, text, step_tag,
+                   event_ts, ingest_ts, token_count, extraction_state, speaker, mention_time,
+                   scope_key, override_key, status, valid_from, valid_until, expires_at,
+                   occurrence_start, slot_key, slot_value, superseded_by,
+                   content_hash, idempotency_key, is_taboo, is_constraint, preference_json, metadata_json
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,NULL,?,?,?,?,NULL,?,?,?,?,?,?)""",
+            (
+                scope[0],
+                scope[1],
+                scope[2],
+                role,
+                text,
+                steps[0] if steps else None,
+                eff_event,
+                eff_ingest,
+                tokens,
+                "done",
+                speaker,
+                eff_mention,
+                scope_key,
+                override_key,
+                valid_from,
+                expires_at,
+                occurrence_start,
+                slot_key,
+                slot_value,
+                content_hash_val,
+                idempotency_key,
+                int(bool(is_taboo_flag)),
+                int(bool(is_constraint_flag)),
+                preference_json,
+                metadata_json,
+            ),
+        )
+        tid = int(cursor.lastrowid)
+        self.conn.execute("INSERT INTO raw_turns_fts(rowid,fts_tokens) VALUES (?,?)", (tid, fts_toks))
+        self.conn.execute(
+            """INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE
+               SET value=CAST(meta.value AS INTEGER)+CAST(excluded.value AS INTEGER)""",
+            (_history_key(scope), str(tokens)),
+        )
+        return tid
+
+    def has_structured_facts(self, *, user_id="default", agent_id="default") -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM facts WHERE user_id=? AND agent_id=? AND status IN ('active','superseded') LIMIT 1",
+            (user_id, agent_id),
+        ).fetchone()
+        return row is not None
+
+    def raw_turns_by_ids(self, turn_ids, *, user_id="default", agent_id="default", session_id=None):
+        ids = sorted({int(tid) for tid in turn_ids if tid is not None})
+        if not ids:
+            return []
+        where, args = _scope_where((user_id, agent_id, session_id), "r.")
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"""SELECT r.turn_id, r.user_id, r.agent_id, r.session_id, r.role, r.text,
+                       r.event_ts, r.ingest_ts, r.speaker, r.mention_time,
+                       r.scope_key, r.override_key, r.status, r.valid_from, r.valid_until,
+                       r.expires_at, r.occurrence_start, r.slot_key, r.slot_value,
+                       r.superseded_by, r.is_taboo, r.is_constraint, r.preference_json
+                FROM raw_turns r
+                WHERE {where} AND r.turn_id IN ({placeholders})""",
+            (*args, *ids),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_turn_identifiers(
+        self,
+        ident_norms,
+        *,
+        user_id="default",
+        agent_id="default",
+        session_id=None,
+        include_superseded=False,
+        ident_types=None,
+        top_n=32,
+    ):
+        norms = sorted({str(n) for n in ident_norms if n})
+        if not norms or top_n <= 0:
+            return []
+        where, args = _scope_where((user_id, agent_id, session_id), "r.")
+        status_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
+        type_sql = ""
+        extra_args = ()
+        if ident_types:
+            tlist = sorted({str(t) for t in ident_types})
+            type_sql = f" AND e.ident_type IN ({','.join('?' for _ in tlist)})"
+            extra_args = tuple(tlist)
+        norm_ph = ",".join("?" for _ in norms)
+        rows = self.conn.execute(
+            f"""SELECT r.turn_id, r.user_id, r.agent_id, r.session_id, r.role, r.text,
+                       r.event_ts, r.ingest_ts, r.speaker, r.mention_time,
+                       r.scope_key, r.override_key, r.status, r.valid_from, r.valid_until,
+                       r.expires_at, r.occurrence_start, r.slot_key, r.slot_value,
+                       r.superseded_by, r.is_taboo, r.is_constraint, r.preference_json,
+                       count(DISTINCT e.ident_norm) AS exact_ident_hit
+                FROM exact_identifiers e
+                JOIN raw_turns r ON e.memory_id = ('turn:' || r.turn_id)
+                WHERE e.ident_norm IN ({norm_ph}){type_sql} AND {where} AND {status_sql}
+                GROUP BY r.turn_id
+                ORDER BY exact_ident_hit DESC, r.event_ts DESC, r.turn_id DESC
+                LIMIT ?""",
+            (*norms, *extra_args, *args, top_n),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def history_tokens(self, scope=DEFAULT_SCOPE):
         return int(self.get_meta(_history_key(scope)) or 0)
@@ -1008,7 +1183,8 @@ class SQLiteStore(Chronicle, WorkspaceStore):
                                           (expression, *args, top_n)))
         return self._search_results(sorted(hits, key=lambda hit: (hit["bm25_score"], hit["id"]))[:top_n], scope, ids_only)
 
-    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None, top_n=40):
+    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None,
+                             include_superseded=False, top_n=40):
         """First-class turn-level BM25 search directly over ``raw_turns_fts``."""
         stems = stem_features(query or "")
         ext = f"{query} {' '.join(stems)}" if stems else (query or "")
@@ -1018,13 +1194,18 @@ class SQLiteStore(Chronicle, WorkspaceStore):
             return []
         scope = (user_id, agent_id, session_id)
         where, args = _scope_where(scope, "r.")
+        status_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
         expression = " OR ".join(f'"{term}"' for term in terms[:128])
         rows = self.conn.execute(
-            f"""SELECT r.turn_id, r.session_id, r.role, r.text, r.event_ts, r.ingest_ts,
-                       r.speaker, r.mention_time, bm25(raw_turns_fts) AS bm25_score
+            f"""SELECT r.turn_id, r.user_id, r.agent_id, r.session_id, r.role, r.text,
+                       r.event_ts, r.ingest_ts, r.speaker, r.mention_time,
+                       r.scope_key, r.override_key, r.status, r.valid_from, r.valid_until,
+                       r.expires_at, r.occurrence_start, r.slot_key, r.slot_value,
+                       r.superseded_by, r.is_taboo, r.is_constraint, r.preference_json,
+                       bm25(raw_turns_fts) AS bm25_score
                 FROM raw_turns_fts
                 JOIN raw_turns r ON r.turn_id = raw_turns_fts.rowid
-                WHERE raw_turns_fts MATCH ? AND {where}
+                WHERE raw_turns_fts MATCH ? AND {where} AND {status_sql}
                 ORDER BY bm25_score, r.turn_id LIMIT ?""",
             (expression, *args, top_n),
         ).fetchall()

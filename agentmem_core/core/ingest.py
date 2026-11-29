@@ -1,13 +1,29 @@
-"""Dual-track ingestion: ungated Conversational Track + salience-gated Procedural Rule Track."""
+"""Dual-track ingestion: Raw-First Conversational Track (0 LLM, <1ms) + salience-gated Procedural Rule Track."""
 from __future__ import annotations
 
+import json
+import re
 import time
 
 from agentmem_core.chrono import parse_session_clock
-from agentmem_core.core.episodes import EpisodeLog
+from agentmem_core.core.episodes import EpisodeLog, build_turn_index_text
 from agentmem_core.core.facts import UnifiedFactLedger
-from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence
-from agentmem_core.lifecycle import explicit_preference
+from agentmem_core.core.scopes import normalize_override_key, normalize_scope_key
+from agentmem_core.core.supersede import SlotSupersedeTracker, extract_state_slot, resolve_relative_occurrence
+from agentmem_core.foresight import interval
+from agentmem_core.identifiers import extract_identifiers
+from agentmem_core.lifecycle import (
+    allergy_slot,
+    changes_state,
+    content_hash,
+    explicit_preference,
+    is_constraint,
+    is_taboo,
+)
+from agentmem_core.linguistics import entity_name
+from agentmem_core.storage.chronicle import version_key
+from agentmem_core.textutil import normalize_entity, strip_step_tags
+from agentmem_core.versioning import extract_versions
 from agentmem_core.vfs.models import (
     enforce_rule_state_machine,
     evaluate_salience_gate,
@@ -16,15 +32,63 @@ from agentmem_core.vfs.models import (
     normalize_node_path,
 )
 
+_GENERIC_SPEAKERS = frozenset({"user", "assistant", "system", "agent", "tool", ""})
+_PROPER_ENTITY_RE = re.compile(r"\b([A-Z][a-zA-Z0-9]+(?:\s+[A-Z][a-zA-Z0-9]+){0,2})\b")
+_CJK_PROPER_STOP = frozenset({"I", "The", "This", "That", "These", "Those", "Yes", "No", "Well", "Hey", "Hi", "Hello", "Thanks", "Thank", "Sure", "Okay", "Ok", "Actually", "Just", "Really", "Also", "Yesterday", "Today", "Tomorrow", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"})
+_PREFERENCE_SLOT_RE = re.compile(
+    r"^(?:[^:]{1,128}:\s*)?I (?:now |currently )?prefer [^.!?;\n]+? for "
+    r"(?:my |the )?([a-z]+(?: [a-z]+){0,2})(?=\s*[.!?;]|$)",
+    re.I,
+)
 
-def _infer_conversational_kind(*, role: str, speaker: str | None, text: str, epistemic_scope: str | None) -> str:
-    if role == "tool" or (speaker or "").casefold() in {"assistant", "agent"} or epistemic_scope == "experience":
-        return "experience"
-    if explicit_preference(text, speaker) is not None:
-        return "preference"
-    if epistemic_scope == "opinion":
-        return "belief"
-    return "world"
+
+def _extract_deterministic_entity_keys(text: str, speaker: str | None) -> list[tuple[str, str]]:
+    """Extract deterministic entity keys (speaker + named proper phrases) in microseconds."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if speaker and speaker.strip().casefold() not in _GENERIC_SPEAKERS:
+        cname = entity_name(speaker)
+        if cname:
+            norm = f"entity:{normalize_entity(cname)}"
+            seen.add(norm)
+            out.append((speaker.strip(), norm))
+            parts = cname.split()
+            if len(parts) >= 2:
+                for p in (parts[0], parts[-1]):
+                    pn = f"entity:{normalize_entity(p)}"
+                    if pn not in seen:
+                        seen.add(pn)
+                        out.append((p, pn))
+    for m in _PROPER_ENTITY_RE.finditer(text):
+        phrase = m.group(1).strip()
+        if len(phrase) < 2 or phrase in _CJK_PROPER_STOP:
+            continue
+        first = phrase.split()[0]
+        if first in _CJK_PROPER_STOP and len(phrase.split()) == 1:
+            continue
+        norm = f"entity:{normalize_entity(phrase)}"
+        if norm not in seen:
+            seen.add(norm)
+            out.append((phrase, norm))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _extract_turn_slot(clean: str, speaker: str | None) -> tuple[str | None, str | None]:
+    """Extract canonical lightweight supersede slot for a conversational turn."""
+    slot = extract_state_slot(clean, speaker=speaker)
+    if slot is not None:
+        return slot.slot_key, slot.slot_value
+    aslot = allergy_slot(clean, speaker)
+    if aslot:
+        subj = (speaker or "user").strip().casefold()
+        return f"{subj}:{aslot}", clean[:120].casefold()
+    if m := _PREFERENCE_SLOT_RE.match(clean):
+        subj = (speaker or "user").strip().casefold()
+        target = " ".join(m.group(1).casefold().split())
+        return f"{subj}:preference:{target}", clean[:120].casefold()
+    return None, None
 
 
 def ingest_conversational_turn(
@@ -50,132 +114,176 @@ def ingest_conversational_turn(
     valid_from: float | str | None = None,
     metadata: dict | None = None,
 ) -> dict:
-    """Conversational ingest track: NO salience gate — always logs L0 + FTS5 + extracts facts."""
-    if idempotency_key:
-        existing = episodes.lookup_idempotency(user_id=user_id, agent_id=agent_id, idempotency_key=idempotency_key)
-        if existing is not None:
-            return {
-                "deduplicated": True,
-                "turn_id": int(existing["turn_id"]),
-                "transcript_id": existing["transcript_id"],
-                "facts": [],
-                "operations": [],
-                "track": "conversational",
-            }
-
+    """Raw-First conversational ingest track: 0 LLM, <1ms, zero rewriting, O(1) exact dedup."""
     mention = parse_session_clock(mention_time)
     now = float(timestamp) if timestamp is not None else (mention if mention is not None else engine._now())
+    eff_mention = now if mention is None else mention
+    eff_event = float(event_time) if event_time is not None else now
+    eff_speaker = speaker or role
+    raw_text = text or ""
+    clean = strip_step_tags(raw_text).strip()
+    chash = content_hash(clean) if clean else ""
+    eff_scope = normalize_scope_key(scope_key or (f"user:{user_id}" if user_id else "global"))
+    eff_override = normalize_override_key(override_key)
 
-    # Delegate atomic turn + fact extraction to core ledger (populates raw_turns + raw_turns_fts + facts)
-    res = engine.add(
-        text,
-        timestamp=now,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        role=role,
-        event_time=event_time,
-        mention_time=now if mention is None else mention,
-        speaker=speaker or role,
+    # 1. O(1) exact idempotency_key check (zero vector search!)
+    if idempotency_key:
+        existing_row = engine.store.conn.execute(
+            """SELECT turn_id FROM raw_turns
+               WHERE user_id=? AND agent_id=? AND idempotency_key=? AND status != 'deleted'
+               LIMIT 1""",
+            (user_id, agent_id, idempotency_key),
+        ).fetchone()
+        if existing_row is not None:
+            tid = int(existing_row["turn_id"])
+            return {
+                "deduplicated": True,
+                "dedup_level": "idempotency_key",
+                "turn_id": tid,
+                "transcript_id": f"tr_turn_{tid}",
+                "facts": [],
+                "operations": [],
+                "superseded_fact_ids": [],
+                "track": "conversational",
+                "raw_first": True,
+            }
+
+    # 2. O(1) exact (user_id, agent_id, session_id, role, content_hash) dedup (zero vector search!)
+    valid_from_ts, expires_at_ts = interval(
+        clean if role == "user" else "",
+        now,
         ttl_seconds=ttl_seconds,
         expires_at=expires_at,
         valid_from=valid_from,
     )
-    turn_id = int(res["turn_id"])
+    if chash and len(clean) >= 16 and expires_at_ts is None and not idempotency_key and not changes_state(clean):
+        dup_row = engine.store.conn.execute(
+            """SELECT turn_id, event_ts FROM raw_turns
+               WHERE user_id=? AND agent_id=? AND session_id=? AND role=?
+                 AND content_hash=? AND status='active'
+               ORDER BY turn_id DESC LIMIT 1""",
+            (user_id, agent_id, session_id, role, chash),
+        ).fetchone()
+        if dup_row is not None and abs(eff_event - float(dup_row["event_ts"])) <= 300.0:
+            tid = int(dup_row["turn_id"])
+            return {
+                "deduplicated": True,
+                "dedup_level": "content_hash",
+                "turn_id": tid,
+                "transcript_id": f"tr_turn_{tid}",
+                "facts": [],
+                "operations": [],
+                "superseded_fact_ids": [],
+                "track": "conversational",
+                "raw_first": True,
+            }
 
-    # Index verbatim raw turn vector (with deterministic stems/speaker/dates) for first-class hybrid RRF recall
-    episodes.index_turn_vector(
-        turn_id,
-        text,
-        embedder=getattr(engine.store, "embedder", None),
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        scope_key=scope_key,
-        speaker=speaker or role,
-        mention_time=now if mention is None else mention,
-    )
+    # 3. Deterministic Raw-First indexing metadata (pure regex/stemmer, 0 LLM, verbatim text preserved!)
+    indexed_text, occ_ts = build_turn_index_text(raw_text, speaker=eff_speaker, mention_time=eff_mention)
+    if occ_ts is None and clean:
+        occ_ts = resolve_relative_occurrence(clean, eff_mention)
 
-    # Always write cold L0 .jsonl.gz archive (zero L0 cold vectorization)
-    rec = episodes.append_cold(
-        turn_id=turn_id,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        role=role,
-        text=text,
-        timestamp=now,
-        speaker=speaker or role,
-        metadata=metadata,
-    )
-    if idempotency_key:
-        episodes.record_idempotency(
-            user_id=user_id,
-            agent_id=agent_id,
+    taboo_flag = 1 if (role == "user" and clean and is_taboo(clean)) else 0
+    constraint_flag = 1 if (role == "user" and clean and is_constraint(clean)) else 0
+    pref_obj = explicit_preference(clean, eff_speaker) if (role == "user" and clean) else None
+    pref_json = json.dumps(pref_obj, ensure_ascii=False) if pref_obj is not None else None
+    meta_json = json.dumps(metadata, ensure_ascii=False) if metadata else "{}"
+
+    slot_key, slot_val = (None, None)
+    if supersede is not None and role == "user" and clean:
+        slot_key, slot_val = _extract_turn_slot(clean, eff_speaker)
+
+    # 4. Single-transaction atomic write: raw_turns + raw_turns_fts + turn_vectors + exact_identifiers + slot supersede
+    superseded_ids: list[str] = []
+    with engine.store.transaction():
+        turn_id = engine.store.append_raw_turn(
+            raw_text,
+            now,
+            event_ts=eff_event,
+            ingest_ts=now,
+            scope=(user_id, agent_id, session_id),
+            role=role,
+            speaker=eff_speaker,
+            mention_time=eff_mention,
+            scope_key=eff_scope,
+            override_key=eff_override,
+            valid_from=valid_from_ts,
+            expires_at=expires_at_ts,
+            occurrence_start=occ_ts,
+            slot_key=slot_key,
+            slot_value=slot_val,
+            content_hash_val=chash,
             idempotency_key=idempotency_key,
-            turn_id=turn_id,
-            transcript_id=rec.transcript_id,
-            text=text,
-            timestamp=now,
+            is_taboo_flag=taboo_flag,
+            is_constraint_flag=constraint_flag,
+            preference_json=pref_json,
+            metadata_json=meta_json,
+            fts_source=indexed_text or clean,
         )
 
-    # Attach unified kind + L0 provenance pointer + M2 slot-level supersede & relative occurrence date
-    created_ids = [op["line_id"] for op in res.get("operations", ()) if op.get("line_id")]
-    superseded_all: list[str] = []
-    if created_ids:
-        rows = engine.store.facts_by_ids(created_ids, scope=(user_id, agent_id, None))
-        resolved_occ = resolve_relative_occurrence(text, now if mention is None else mention)
-        for fact in rows:
-            kind = _infer_conversational_kind(
-                role=role,
-                speaker=speaker,
-                text=fact["plain"],
-                epistemic_scope=fact.get("epistemic_scope"),
-            )
-            salience = "taboo" if fact.get("is_taboo") else ("preference" if kind == "preference" else "normal")
-            ledger.attach(
-                fact_id=fact["id"],
-                user_id=user_id,
-                agent_id=agent_id,
-                kind=kind,
-                scope_key=scope_key,
-                override_key=override_key,
-                title="",
-                content=fact["plain"],
-                verification_status="verified",
-                salience_tag=salience,
-                always_active=bool(fact.get("is_taboo") and fact.get("is_constraint")),
-                source_transcript_ids=[rec.transcript_id],
-                timestamp=now,
-            )
-            # Persist relative occurrence_start when turn uses relative time ("yesterday", "3 weeks ago")
-            if resolved_occ is not None and not fact.get("occurrence_start"):
-                try:
+        # Lightweight slot-level supersede directly on raw_turns
+        if slot_key and slot_val is not None:
+            slot_ts = float(occ_ts if occ_ts is not None else eff_event)
+            older_rows = engine.store.conn.execute(
+                """SELECT turn_id, slot_value, occurrence_start, event_ts
+                   FROM raw_turns
+                   WHERE user_id=? AND agent_id=? AND slot_key=? AND status='active' AND turn_id <> ?
+                   ORDER BY event_ts ASC, turn_id ASC""",
+                (user_id, agent_id, slot_key, turn_id),
+            ).fetchall()
+            for orow in older_rows:
+                old_tid = int(orow["turn_id"])
+                old_ts = float(orow["occurrence_start"] if orow["occurrence_start"] is not None else orow["event_ts"])
+                if old_ts <= slot_ts and orow["slot_value"] != slot_val:
                     engine.store.conn.execute(
-                        "UPDATE facts SET occurrence_start=? WHERE id=? AND occurrence_start IS NULL",
-                        (float(resolved_occ), fact["id"]),
+                        "UPDATE raw_turns SET status='superseded', valid_until=?, superseded_by=? WHERE turn_id=?",
+                        (slot_ts, turn_id, old_tid),
                     )
-                except Exception:
-                    pass
-            # Slot-level supersede: atomically mark older conflicting same-slot facts superseded
-            if supersede is not None and role == "user":
-                sup_res = supersede.register_and_supersede(
-                    fact_id=fact["id"],
-                    text=fact["plain"],
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    speaker=speaker or role,
-                    event_ts=float(resolved_occ if resolved_occ is not None else now),
-                )
-                if sup_res and sup_res["superseded_ids"]:
-                    superseded_all.extend(sup_res["superseded_ids"])
-    engine.store.commit()
+                    superseded_ids.append(f"turn:{old_tid}")
+
+        # Deterministic exact_identifiers + 8-type versions + lightweight entity keys (0 LLM!)
+        mem_id = f"turn:{turn_id}"
+        ident_rows: list[tuple[str, str, str, str]] = []
+        if clean:
+            for item in extract_identifiers(clean):
+                ident_rows.append((mem_id, item.ident, item.ident_norm, item.ident_type))
+            for ver in extract_versions(clean):
+                for depth in range(1, ver.precision_depth + 1):
+                    ident_rows.append((mem_id, ver.literal, version_key(ver.numeric_tuple[:depth]), "version_precision"))
+                if ver.qualifier_op != "==":
+                    ident_rows.append((mem_id, ver.literal, "version-range:" + ver.product_family, "version_precision"))
+            for raw_ent, ent_norm in _extract_deterministic_entity_keys(clean, eff_speaker):
+                ident_rows.append((mem_id, raw_ent, ent_norm, "entity_key"))
+        if ident_rows:
+            engine.store.conn.executemany(
+                "INSERT OR IGNORE INTO exact_identifiers(memory_id, ident, ident_norm, ident_type) VALUES (?,?,?,?)",
+                ident_rows,
+            )
+
+        # Index turn vector inside the same transaction (zero extra disk sync!)
+        episodes.index_turn_vector(
+            turn_id,
+            raw_text,
+            embedder=getattr(engine.store, "embedder", None),
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            scope_key=eff_scope,
+            speaker=eff_speaker,
+            mention_time=eff_mention,
+            indexed_text=indexed_text or clean,
+            occurrence_start=occ_ts,
+        )
+
     return {
-        **res,
         "deduplicated": False,
-        "transcript_id": rec.transcript_id,
-        "superseded_fact_ids": superseded_all,
+        "turn_id": turn_id,
+        "transcript_id": f"tr_turn_{turn_id}",
+        "facts": [],
+        "operations": [{"action": "RAW_INSERT", "line_id": f"turn:{turn_id}", "turn_id": turn_id}],
+        "superseded_fact_ids": superseded_ids,
         "track": "conversational",
+        "raw_first": True,
     }
 
 
@@ -245,29 +353,24 @@ def ingest_procedural_rule(
     tids = list(source_transcript_ids)
     if not turns:
         raw_text = f"[rule:{norm_path}] {title}: {structured}"
-        turn_id = engine.store.append_turn(
+        turn_id = engine.store.append_raw_turn(
             raw_text,
             now,
+            event_ts=now,
+            ingest_ts=now,
             scope=(user_id, agent_id, session_id),
             role="system",
-            extraction_state="done",
             speaker="system",
             mention_time=now,
-        )
-        rec = episodes.append_cold(
-            turn_id=turn_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            role="system",
-            text=raw_text,
-            timestamp=now,
-            speaker="system",
-            metadata={"vfs_path": norm_path, "kind": "rule"},
+            scope_key=normalize_scope_key(scope_key or (f"user:{user_id}" if user_id else "global")),
+            override_key="",
+            metadata_json=json.dumps({"vfs_path": norm_path, "kind": "rule"}, ensure_ascii=False),
+            fts_source=raw_text,
         )
         turns = [turn_id]
-        if rec.transcript_id not in tids:
-            tids.append(rec.transcript_id)
+        tr_ref = f"tr_turn_{turn_id}"
+        if tr_ref not in tids:
+            tids.append(tr_ref)
 
     # Check optimistic lock BEFORE writing fact so a lock conflict leaves the ledger untouched
     eff_scope = scope_key or (f"user:{user_id}" if user_id else "global")

@@ -269,6 +269,28 @@ class PostgresStore(SQLiteStore):
         self.migrate_chronicle(postgres=True)
         self.migrate_workspace(postgres=True)
         self.migrate_allergy_slots()
+        for col_name, col_def in (
+            ("scope_key", "TEXT NOT NULL DEFAULT 'global'"),
+            ("override_key", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("valid_from", "DOUBLE PRECISION"),
+            ("valid_until", "DOUBLE PRECISION"),
+            ("expires_at", "DOUBLE PRECISION"),
+            ("occurrence_start", "DOUBLE PRECISION"),
+            ("slot_key", "TEXT"),
+            ("slot_value", "TEXT"),
+            ("superseded_by", "BIGINT"),
+            ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("idempotency_key", "TEXT"),
+            ("is_taboo", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_constraint", "INTEGER NOT NULL DEFAULT 0"),
+            ("preference_json", "TEXT"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            self.conn.execute(f"ALTER TABLE raw_turns ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_hash ON raw_turns(user_id,agent_id,session_id,content_hash)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_idem ON raw_turns(user_id,agent_id,idempotency_key)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_slot ON raw_turns(user_id,agent_id,slot_key,status)")
 
         # Vector tier: VectorChord RaBitQ (vchordrq) > pgvectorscale DiskANN > pgvector HNSW
         self.indexed_dimensions = {dim for dim in (self.fallback_embedder.dim, getattr(self.embedder, "dim", None))
@@ -428,7 +450,8 @@ class PostgresStore(SQLiteStore):
         hits = [row for table in tables for row in self._lexical(table, query, where, args, top_n)]
         return self._search_results(sorted(hits, key=lambda row: (row["bm25_score"], row["id"]))[:top_n], scope, ids_only)
 
-    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None, top_n=40):
+    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None,
+                             include_superseded=False, top_n=40):
         """First-class turn-level lexical search over ``raw_turns_fts`` on PostgreSQL."""
         from agentmem_core.linguistics import stem_features
         from agentmem_core.storage.sqlite import _TURN_FTS_STOP
@@ -441,16 +464,20 @@ class PostgresStore(SQLiteStore):
             return []
         scope = (user_id, agent_id, session_id)
         where, args = _scope_where(scope, "r.")
+        status_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
         expression = " OR ".join(terms[:64])
         rows = self.conn.execute(
             f"""WITH q AS (SELECT websearch_to_tsquery('simple', ?) AS ts)
-                SELECT r.turn_id, r.session_id, r.role, r.text, r.event_ts, r.ingest_ts,
-                       r.speaker, r.mention_time,
+                SELECT r.turn_id, r.user_id, r.agent_id, r.session_id, r.role, r.text,
+                       r.event_ts, r.ingest_ts, r.speaker, r.mention_time,
+                       r.scope_key, r.override_key, r.status, r.valid_from, r.valid_until,
+                       r.expires_at, r.occurrence_start, r.slot_key, r.slot_value,
+                       r.superseded_by, r.is_taboo, r.is_constraint, r.preference_json,
                        -ts_rank_cd(to_tsvector('simple', f.fts_tokens), q.ts) AS bm25_score
                 FROM raw_turns_fts f
                 JOIN raw_turns r ON r.turn_id = f.rowid
                 CROSS JOIN q
-                WHERE to_tsvector('simple', f.fts_tokens) @@ q.ts AND {where}
+                WHERE to_tsvector('simple', f.fts_tokens) @@ q.ts AND {where} AND {status_sql}
                 ORDER BY bm25_score, r.turn_id LIMIT ?""",
             (expression, *args, top_n),
         ).fetchall()

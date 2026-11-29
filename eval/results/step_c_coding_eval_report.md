@@ -16,11 +16,11 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `procedural-rule + code-anchor` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `7c9d4ae-dirty` |
 | `seed` | `42` |
 | `dataset` | `coding_reuse_pairs(n=30, stale_traps=10, distractors=10)` |
 | `dataset_sha256` | `synthetic/in-memory` |
-| `timestamp_utc` | `2026-11-24T06:22:26Z` |
+| `timestamp_utc` | `2026-11-29T04:39:32Z` |
 
 - **G2 Gate Status**: `PASS`
 
@@ -35,7 +35,7 @@
 | False-Injection Rate (10 unrelated) | — | **0.00%** | target `<= 5%` |
 | Stale Drift Detection Rate (10 traps) | — | **100.00%** | target `100%` |
 | Stale-Rule Misleading Rate (10 traps) | — | **0.00%** | target `0.00%` |
-| Ambient P95 Latency / LLM Calls | — | **3.879 ms / 0 LLM** | G4 millisecond + 0 LLM |
+| Ambient P95 Latency / LLM Calls | — | **4.479 ms / 0 LLM** | G4 millisecond + 0 LLM |
 
 ## Breakdown by Pitfall Class
 

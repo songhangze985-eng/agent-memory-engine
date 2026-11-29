@@ -827,11 +827,56 @@ class UnifiedMemoryEngine:
             timestamp=timestamp,
         )
 
+    def archive_cold(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None, before_ts: float | None = None) -> dict:
+        """Explicitly export raw turns to the ``.jsonl.gz`` cold archive (off the hot write path)."""
+        return self.episodes.archive_cold(
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            before_ts=before_ts,
+        )
+
     def rebuild_from_episodes(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> dict:
         return rebuild_from_episodes(self, user_id=user_id, agent_id=agent_id, session_id=session_id)
 
     def forget(self, target=None, *, query: str | None = None, hard: bool = False, user_id: str = "default", agent_id: str = "default") -> bool:
-        return self._engine.forget(target, query=query, hard=hard, user_id=user_id, agent_id=agent_id)
+        removed_raw = False
+        if isinstance(target, str) and target.startswith("turn:") and target.split(":", 1)[1].isdigit():
+            tid = int(target.split(":", 1)[1])
+            with self.store.transaction():
+                if hard:
+                    cur = self.store.conn.execute(
+                        "DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?",
+                        (tid, user_id, agent_id),
+                    )
+                    self.store.conn.execute("DELETE FROM raw_turns_fts WHERE rowid=?", (tid,))
+                else:
+                    cur = self.store.conn.execute(
+                        "UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=? AND status!='deleted'",
+                        (tid, user_id, agent_id),
+                    )
+                self.store.conn.execute("DELETE FROM turn_vectors WHERE turn_id=?", (tid,))
+                self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
+                removed_raw = cur.rowcount > 0
+            if removed_raw:
+                self.episodes.invalidate_vector_cache()
+                return True
+        if query:
+            hits = self.episodes.search_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
+            if hits:
+                tids = [int(h["turn_id"]) for h in hits]
+                with self.store.transaction():
+                    for tid in tids:
+                        if hard:
+                            self.store.conn.execute("DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
+                            self.store.conn.execute("DELETE FROM raw_turns_fts WHERE rowid=?", (tid,))
+                        else:
+                            self.store.conn.execute("UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
+                        self.store.conn.execute("DELETE FROM turn_vectors WHERE turn_id=?", (tid,))
+                        self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (f"turn:{tid}",))
+                self.episodes.invalidate_vector_cache()
+                removed_raw = True
+        return self._engine.forget(target, query=query, hard=hard, user_id=user_id, agent_id=agent_id) or removed_raw
 
     def drilldown(self, turn_ids: list[int], *, window: int = 1, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> list[dict]:
         return self.store.get_turn_window(turn_ids, window, user_id, agent_id, by_id=True, session_id=session_id)

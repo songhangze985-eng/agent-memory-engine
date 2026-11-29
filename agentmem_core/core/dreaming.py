@@ -235,6 +235,27 @@ def dream_beliefs(
         f for f in engine.store.snapshot(scope=owner, include_cold=False, include_superseded=False)
         if f.get("memory_type") == "fact" and f.get("epistemic_scope") != "opinion" and f.get("source_turn_ids")
     ]
+    covered_tids = {int(t) for f in facts for t in (f.get("source_turn_ids") or ())}
+    raw_rows = engine.store.conn.execute(
+        """SELECT turn_id, role, speaker, text, event_ts, mention_time
+           FROM raw_turns
+           WHERE user_id=? AND agent_id=? AND status='active' AND role != 'system'
+           ORDER BY turn_id ASC""",
+        (user_id, agent_id),
+    ).fetchall()
+    for r in raw_rows:
+        tid = int(r["turn_id"])
+        if tid in covered_tids:
+            continue
+        facts.append({
+            "id": f"turn:{tid}",
+            "plain": r["text"],
+            "speaker": r["speaker"] or r["role"],
+            "role": r["role"],
+            "event_time_start": float(r["event_ts"]),
+            "mention_time": float(r["mention_time"] if r["mention_time"] is not None else r["event_ts"]),
+            "source_turn_ids": [tid],
+        })
     if not facts:
         return {"belief_ids": [], "mode": "none", "count": 0}
 

@@ -462,6 +462,21 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     @app.post("/v1/tools/dispatch")
     def dispatch(body: Dispatch):
         with lock:
+            if body.name == "memory_search":
+                shim = _get_v1_shim(app)
+                if shim is not None:
+                    args = body.arguments if isinstance(body.arguments, dict) else json.loads(body.arguments)
+                    rec = shim.recall(
+                        args.get("query", ""),
+                        **body.owner(),
+                        session_id=body.session_id,
+                        top_k=args.get("top_k", 10),
+                        include_cold=bool(args.get("include_cold", False)),
+                    )
+                    return [
+                        {"id": f["id"], "text": f.get("text") or f.get("plain", ""), "score": f.get("final_score", 0.0), "source_turn_ids": f.get("source_turn_ids", [])}
+                        for f in rec.get("ranked", ())
+                    ]
             return app.state.engine.dispatch_tool(body.name, body.arguments, **body.owner(),
                                                   session_id=body.session_id, tool_call_id=body.tool_call_id)
 
