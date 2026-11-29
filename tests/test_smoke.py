@@ -12,9 +12,9 @@ def test_isolated_fact_survives_noise_and_reload(tmp_path):
     assert first["route"] == TASK
     assert "苯甲酸钠" in first["response"]
     assert engine.fallback_count == 0
-    keys = set(engine.store.z_index())
+    keys = set(engine.store.entity_keys())
     assert "人物:老周" in keys
-    assert any(line["isolated"] for block in engine.store.active_snapshot() for line in block["lines"] if "苯甲酸钠" in line["plain"])
+    assert any(line["is_constraint"] for line in engine.store.snapshot(include_superseded=False) if "苯甲酸钠" in line["plain"])
 
     reloaded = CognitiveMemoryEngine(db_path=path)
     second = reloaded.answer("老周对哪种防腐剂过敏？", timestamp=80)
@@ -29,7 +29,7 @@ def test_overwrite_suppresses_the_repeated_habit():
     result = engine.answer("这周的周会安排在什么时候？", timestamp=300)
     assert "周五" in result["response"], result["response"]
     assert "周三" not in result["response"], result["response"]
-    active = [line for block in engine.store.active_snapshot() for line in block["lines"] if line["attribute"] == "周会时间"]
+    active = [line for line in engine.store.snapshot(include_superseded=False) if line["attribute"] == "周会时间"]
     assert len(active) == 1
     assert active[0]["revision"] >= 1
 

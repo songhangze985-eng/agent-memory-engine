@@ -36,7 +36,10 @@
   - `LongMemEval-S` (100q)：离线 QA **`37.00%`**（较改造前 `31.00%` 提升 `+6.00 pp`）、Turn R@10 **`74.59%`**、MRR **`0.5874`**（改造前 `0.4893`），`extraction_miss = 0.00%`、`assembly_truncation = 0.00%`。
   - `LoCoMo` (200q)：离线 QA **`9.50%`**、Turn R@10 **`51.88%`**、MRR **`0.4571`**。
   - `MemBench` (200q)：离线 MCQ QA **`54.00%`**（改造前 `53.00%`）、Turn R@10 **`75.86%`**、MRR **`0.6944`**。
-- **写入层 Raw-First 瘦身实测**：1,000 条对话写入耗时从 `10.441 s` 降至 **`0.678 s`**（**`15.4×` 提速**，`1,474.3 turns/s`，`0.678 ms/turn`），热路径 `.jsonl.gz` 写入数为 `0`（改由 `archive_cold()` 按需冷归档）；SQLite 核心表从 `27` 张收口至 **精确 6 张核心表**，物理删除 9 个历史遗留模块（`notebook.py`、`prompts/notebook_layout.txt`、`anchors.py`、`distance.py`、`zaxis.py`、`timeline.py`、`vfs/store.py`、`vfs/engine.py`、`vfs/index.py`）。
+- **写入层 Raw-First 瘦身与 Phase 1–4 工程收敛实测**：
+  - 1,000 条对话写入耗时从 `10.441 s` 降至 **`0.678 s`**（**`15.4×` 提速**，`1,474.3 turns/s`，`0.678 ms/turn`），热路径 `.jsonl.gz` 写入数为 `0`（改由 `archive_cold()` 按需冷归档）。
+  - SQLite 与 PostgreSQL 统一收敛至**精确 6 张核心表 + 1 张系统运行态表（`raw-first-6+1-tables`，`PRAGMA user_version = 2`）**；彻底物理删除全部历史 v1 27 表存储层与失效模块（`storage/{sqlite,lance,chronicle,workspace}.py`、`consolidator.py`、`notebook.py`、`prompts/notebook_layout.txt`、`anchors.py`、`distance.py`、`zaxis.py`、`timeline.py`、`vfs/{store,engine,index}.py`），并提供无损幂等迁移工具 `agentmem-core migrate-v1 <old.db> <new.db>`。
+  - **Phase 1–4 核心增强**：多宿主跨 Agent 共享默认对齐 + `--isolate-host` 隔离与首次共享授权、默认高置信度敏感凭据脱敏（`redact_secrets=True`）、本机离线 ONNX 语义向量（`fastembed` / `BAAI/bge-small-en-v1.5`）+ 真 LanceDB ANN 侧车索引 + G4 预算内复杂度门控 LLM Planner、零依赖多语言（Python/JS/TS/Go/Rust/Java）C1 AST/花括号作用域符号锚点 + lockfile/`git_commit` 锚点 + Git Hooks 自动漂移核验，以及 HTTP 服务非阻塞 LLM 锁（`ReleasableRLock` 在远程 LLM I/O 期间释放锁，不阻塞 `/health` 与 `/v2/memory/ambient`）。
 
 ### 2. Coding 场景：步骤 C 经验复用、陈旧防误导与误注入评测（G2）
 
@@ -57,11 +60,12 @@
 
 | 验证项 | 规模与内容 | 实测结果 | 证据报告 / 测试 |
 | :--- | :--- | :--- | :--- |
-| **Raw-First 写入吞吐** | 1,000 条对话（含标识符/8 类版本/实体键/统一 FTS5/向量） | **`0.678 s`**（`1,474.3 turns/s`，`0.678 ms/turn`，较改造前 `10.441 s` **15.4× 提速**）· 精确 **6 表** | [test_raw_first_6tables.py](tests/test_raw_first_6tables.py) |
+| **Raw-First 写入吞吐** | 1,000 条对话（含标识符/8 类版本/实体键/统一 FTS5/向量） | **`0.678 s`**（`1,474.3 turns/s`，`0.678 ms/turn`，较改造前 `10.441 s` **15.4× 提速**）· 精确 **6+1 表** | [test_raw_first_6tables.py](tests/test_raw_first_6tables.py) |
 | **C3 Ambient 压测 (G4)** | 1,000 条规则/锚点 × 240 次混合查询（挂毒丸 LLM） | **0 LLM 调用** · **P50 2.329 ms / P95 5.516 ms / P99 5.898 ms** · 锚点召回 100% · 陈旧泄漏 0% · 误注入 0% | [c3_ambient_perf_report.md](eval/results/c3_ambient_perf_report.md) |
+| **多语言真仓与无泄漏 SWE 流评测** | 多进程 Hook 复用 + 5 语言 AST 锚点 + Git Hook 漂移 + 无泄漏 SWE-ContextBench 流 | **PASS**（误判陈旧 `0.0%`、真漂移检出 `100%`、隐式路径命中 `100%`、`oracle_leakage=false`、Ambient 均值 `2.22 ms`） | `python3 -m eval.coding.real_repo_eval` |
 | **步骤 D 混合场景 (RealMem)** | 2 项目多会话演进：跨对话/coding 用户偏好共享、项目规则覆盖用户偏好、跨仓库隔离、中期升级陈旧剔除、双 profile 并行挂载 | **8/8 PASS (100%)** | [step_d_hybrid_realmem_report.md](eval/results/step_d_hybrid_realmem_report.md) |
-| **G3 架构通用契约** | AST + 正则扫描 `agentmem_core/core/` 零 `if profile == ...`；精确 6 表双 profile 契约；`/v1/*` & `/v2/vfs/*` 零独立表真转发 | **PASS**（核心 0 分支，6 张核心表） | [test_universal_profiles_and_scopes.py](tests/test_universal_profiles_and_scopes.py) |
-| **自建专项门禁** | 精确标识符 120 题 + 版本号 80 题 + 日历 60 题 + 抗压长程 (100K) | **4/4 PASS（不计综合分，`stress_avg_tokens=100.08`）** | `python3 -m eval.gates.run_gates` |
+| **G3 架构通用契约 & Phase 4 验收** | AST 扫描 `agentmem_core/core/` 零 `if profile` 分支；6+1 表 SQLite/PG 契约；v1 27 表物理清除；`migrate-v1` 幂等迁移；HTTP 非阻塞 LLM 锁 | **PASS**（核心 0 分支，6+1 表，全量 `255 passed`） | [test_universal_profiles_and_scopes.py](tests/test_universal_profiles_and_scopes.py), [test_phase4_v1_removal_and_pg.py](tests/test_phase4_v1_removal_and_pg.py) |
+| **自建专项门禁** | 精确标识符 120 题 + 版本号 80 题 + 日历 60 题 + 抗压长程 (100K) | **4/4 PASS（不计综合分，`stress_avg_tokens=120.4`，`long_horizon_passed=True`）** | `python3 -m eval.gates.run_gates` |
 
 ---
 
@@ -76,11 +80,12 @@ flowchart TB
   subgraph Core["UnifiedMemoryEngine Raw-First 通用单核（agentmem_core/core/）"]
     Ingest["1. Raw-First 写入与信号抽取 · ingest.py + signals.py + supersede.py<br/>• 对话轨道 ingest_turn()：原话直落（0 LLM，<1ms/turn）· O(1) 幂等/哈希去重 · 槽位 supersede<br/>• 规则轨道 ingest_rule()：三问门控 · 乐观锁(409) · 内联快照回滚 · C1 代码锚点<br/>• 信号轨道 ingest_event()：fail→pass / 用户纠正 / 文件漂移 + G4 写入上限"]
 
-    subgraph Storage["2. 极简 6 表单一存储核心 · storage/raw_first.py（27 表 → 6 表）"]
-      T1[("1. raw_turns<br/>原话直存 + 槽位 supersede<br/>archive_cold() 按需冷归档")]
+    subgraph Storage["2. 极简 6+1 表单一存储核心 · storage/raw_first.py & postgres.py（27 表 → 6+1 表）"]
+      T1[("1. raw_turns<br/>原话直存 + 槽位 supersede<br/>默认敏感信息脱敏 + archive_cold()")]
       T2[("2. memory_rules<br/>规则 / 反思 belief<br/>+ 内联 status='snapshot' 回滚")]
-      T3[("3. memory_fts & 4. memory_vectors<br/>统一 FTS5 词法索引 + 统一向量索引<br/>同时覆盖 raw_turns 与 memory_rules")]
-      T4[("5. exact_identifiers & 6. fact_code_anchors<br/>精确代码符号 / 8 类版本精度 / 实体键<br/>+ C1 代码锚点陈旧检测")]
+      T3[("3. memory_fts & 4. memory_vectors<br/>统一 FTS5 / PG GIN 词法索引<br/>+ ONNX BGE / LanceDB ANN 向量")]
+      T4[("5. exact_identifiers & 6. fact_code_anchors<br/>精确代码符号 / 8 类版本精度 / 实体键<br/>+ 5 语言 AST / lockfile / git_commit 锚点")]
+      T7[("7. runtime_state（系统态表）<br/>TaskWorkspace / tool_calls / core_profile<br/>宿主共享授权与写入配额")]
     end
 
     Hot["3a. Ambient 热路径（G4：0 LLM，P95 ~5.5ms）· ambient.py<br/>代码锚点 O(log N) + 精确标识/版本 + 统一 FTS5 + ScopeChain 覆盖 + stale 剔除"]
@@ -135,6 +140,12 @@ agentmem-core host install codex --repo-root /path/to/your/repo --user-id alice
 
 # OpenCode：自动写入 opencode.json
 agentmem-core host install opencode --repo-root /path/to/your/repo --user-id alice
+
+# 安装 Git post-checkout / post-merge 钩子：切分支或拉代码后自动核验 C1 锚点并标 stale
+agentmem-core host install-git-hooks --repo-root /path/to/your/repo --user-id alice
+
+# 旧版 v1（27 表）SQLite 数据库无损幂等迁移至 6+1 Raw-First 统一库
+agentmem-core migrate-v1 /path/to/legacy_v1.db /path/to/unified_v2.db
 
 # 任意标准 MCP 客户端直接启动 stdio MCP Server
 agentmem-core --db-url /path/to/memory.db mcp-serve --profile coding --repo-id my-repo --repo-root /path/to/your/repo

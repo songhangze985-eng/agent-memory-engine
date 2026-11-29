@@ -18,9 +18,15 @@ from agentmem_core.extract import is_greeting
 from agentmem_core.identifiers import compares_versions
 from agentmem_core.router import CASUAL, route_query
 from agentmem_core.storage.base import RecallFilter
-from agentmem_core.storage.chronicle import version_key
 from agentmem_core.textutil import strip_step_tags
-from agentmem_core.versioning import extract_versions, score_version_match
+from agentmem_core.versioning import extract_versions, score_version_match, version_key
+
+
+_TABOO_QUERY_RE = re.compile(
+    r"过敏|忌口|禁忌|例外|注意|限制|特别情况|饮食|不能吃|禁止|"
+    r"\b(?:allerg\w*|taboo|exception|restriction|special\s+case|dietary|avoid|forbidden|constraint|cannot\s+eat)\b",
+    re.I,
+)
 
 
 def _recency_weight(ts: float | None, reference_time: float | None, half_life_days: float = 90.0) -> float:
@@ -302,6 +308,8 @@ def _search_raw_turns_exact_and_versions(
         ver_keys: set[str] = set()
         for v in qplan.versions:
             ver_keys.add(version_key(v.numeric_tuple[: min(2, v.precision_depth)]))
+            if v.qualifier_op != "==":
+                ver_keys.add(version_key(v.numeric_tuple[:1]))
             ver_keys.add("version-range:" + v.product_family)
         raw_hits = store.search_turn_identifiers(
             ver_keys,
@@ -430,6 +438,8 @@ def _search_rules_exact_and_versions(
         ver_keys: set[str] = set()
         for v in qplan.versions:
             ver_keys.add(version_key(v.numeric_tuple[: min(2, v.precision_depth)]))
+            if v.qualifier_op != "==":
+                ver_keys.add(version_key(v.numeric_tuple[:1]))
             ver_keys.add("version-range:" + v.product_family)
         rule_hits = store.search_rule_identifiers(
             ver_keys,
@@ -636,6 +646,11 @@ def unified_recall(
     # 1. Check whether structured rules/beliefs exist in memory_rules (O(1) indexed probe!)
     has_structured = engine.store.has_structured_facts(user_id=user_id, agent_id=agent_id)
     ranked: list[dict] = []
+    historical_filter = bool(
+        filters is not None
+        and (filters.time_start is not None or filters.time_end is not None or filters.historical_window is not None)
+    )
+    eff_include_superseded = (not qplan.exclude_superseded) or historical_filter
 
     if has_structured and not qplan.identifiers and not qplan.versions:
         rule_hits = engine.store.search_rules_hybrid(
@@ -643,7 +658,8 @@ def unified_recall(
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
-            include_superseded=not qplan.exclude_superseded,
+            include_superseded=eff_include_superseded,
+            include_cold=include_cold,
             as_of=eff_as_of,
             top_n=max(effective_top_k, 30),
         )
@@ -742,7 +758,7 @@ def unified_recall(
             agent_id=agent_id,
             session_id=session_id,
             reference_time=reference_time,
-            include_superseded=not qplan.exclude_superseded,
+            include_superseded=eff_include_superseded,
             as_of=eff_as_of,
             preference_query=bool(qplan.parsed.get("preference_query")),
             top_n=50,
@@ -767,7 +783,7 @@ def unified_recall(
                     agent_id=agent_id,
                     session_id=session_id,
                     reference_time=reference_time,
-                    include_superseded=not qplan.exclude_superseded,
+                    include_superseded=eff_include_superseded,
                     as_of=eff_as_of,
                     preference_query=bool(qplan.parsed.get("preference_query")),
                     top_n=30,
@@ -811,10 +827,10 @@ def unified_recall(
                     user_id=user_id,
                     agent_id=agent_id,
                     session_id=session_id,
-                    include_superseded=not qplan.exclude_superseded,
+                    include_superseded=eff_include_superseded,
                     include_cold=include_cold or qplan.is_historical,
                 )
-                if qplan.exclude_superseded:
+                if not eff_include_superseded or not (include_cold or qplan.is_historical):
                     all_t2f = engine.store.facts_for_turn_ids(
                         turn_ids,
                         user_id=user_id,
@@ -830,7 +846,7 @@ def unified_recall(
                         if not live_fids:
                             superseded_turn_ids.add(tid)
 
-            if qplan.exclude_superseded:
+            if not eff_include_superseded:
                 for hit in ep_hits:
                     tid = int(hit["turn_id"])
                     if hit.get("status") == "superseded" or f"turn:{tid}" in superseded_ids:
@@ -920,7 +936,9 @@ def unified_recall(
                 hydrated_by_id: dict[str, dict] = {}
                 if missing_fids:
                     for row in engine.store.facts_by_ids(missing_fids, scope=scope):
-                        if qplan.exclude_superseded and (row.get("status") != "active" or row["id"] in superseded_ids):
+                        if not eff_include_superseded and (row.get("status") != "active" or row["id"] in superseded_ids):
+                            continue
+                        if filters is not None and not _matches_recall_filter(row, filters):
                             continue
                         if row.get("memory_type") in {"procedural", "observation"} or row.get("epistemic_scope") == "opinion":
                             continue
@@ -1014,6 +1032,15 @@ def unified_recall(
                     fused_normal.append(item)
 
                 ranked = [*pinned_core, *fused_normal]
+                if ranked and _TABOO_QUERY_RE.search(query or ""):
+                    taboo_pre = [
+                        f for f in ranked
+                        if (f.get("is_taboo") or f.get("is_constraint") or f.get("salience_tag") == "taboo")
+                        and f.get("memory_type") != "observation"
+                    ]
+                    if taboo_pre:
+                        t_ids_pre = {f["id"] for f in taboo_pre}
+                        ranked = [*taboo_pre, *(f for f in ranked if f["id"] not in t_ids_pre)]
                 if effective_packing == "top_k":
                     ranked = ranked[:effective_top_k]
                 else:
@@ -1044,7 +1071,7 @@ def unified_recall(
             ranked = [*in_win, *out_win]
 
     # 5. M2 Slot-Level Supersede State Filter & Cross-Session Update Dominance
-    if qplan.exclude_superseded:
+    if not eff_include_superseded:
         ranked = [
             f for f in ranked
             if f.get("status") != "superseded" and f["id"] not in superseded_ids
@@ -1086,7 +1113,7 @@ def unified_recall(
             query,
             scope=scope,
             existing_ids=existing_ids,
-            exclude_superseded=qplan.exclude_superseded,
+            exclude_superseded=not eff_include_superseded,
             include_cold=include_cold or qplan.is_historical,
             packing_mode=effective_packing,
         )
@@ -1133,6 +1160,27 @@ def unified_recall(
     overridden_by_scope: list[dict] = []
     if eff_scope_chain is not None:
         ranked, overridden_by_scope = apply_scope_precedence(ranked, eff_scope_chain, suppress_overridden=True)
+
+    # 6c. Constraint/Taboo Priority Lift: when query asks for exceptions/taboos/allergies/constraints,
+    # promote matching active taboo/constraint memories ahead of high-frequency routine chatter.
+    if ranked and _TABOO_QUERY_RE.search(query or ""):
+        taboo_hits = [
+            f for f in ranked
+            if (f.get("is_taboo") or f.get("is_constraint") or f.get("salience_tag") == "taboo")
+            and f.get("memory_type") != "observation"
+        ]
+        if taboo_hits:
+            t_ids = {f["id"] for f in taboo_hits}
+            for f in taboo_hits:
+                f["zone"] = "INNER"
+                f["final_score"] = max(float(f.get("final_score") or 0.0), 0.95)
+                f["ce_score"] = max(float(f.get("ce_score") or 0.0), 0.95)
+            non_taboo = [f for f in ranked if f["id"] not in t_ids]
+            for f in non_taboo:
+                if int(f.get("mention_count") or 1) >= 2:
+                    f["zone"] = "BELT"
+                f["final_score"] = min(float(f.get("final_score") or 0.0), 0.25)
+            ranked = [*taboo_hits, *non_taboo]
 
     # 7. M2 Demoted Recency Tie-Breaker: ONLY breaks near-ties (<=5% gap) on non-historical, non-temporal queries!
     if qplan.allow_recency_tiebreak and len(ranked) >= 2:

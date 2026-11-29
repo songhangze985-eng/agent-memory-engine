@@ -1,179 +1,339 @@
-"""One-time migration from the split notebook schema to the fact ledger."""
+"""Lossless migration tool converting legacy v1 (27-table) SQLite DBs to the unified 6+1 Raw-First schema."""
+from __future__ import annotations
 
-from collections import defaultdict
 import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any
 
-from agentmem_core.textutil import merge_step_ids, step_ids_in, strip_step_tags, tokenize_for_fts
-from agentmem_core.lifecycle import content_hash, is_constraint
-
-
-def migrate_identifiers(store, tokenizer):
-    conn = store.conn
-    rebuild = []
-    for table in ("facts_fts", "raw_turns_fts"):
-        row = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
-        if row is None:
-            continue
-        schema = row[0]
-        if tokenizer not in schema:
-            rebuild.append(table)
-            conn.execute(f"DROP TABLE {table}")
-            columns = "" if table == "raw_turns_fts" else "fact_id UNINDEXED,user_id UNINDEXED,agent_id UNINDEXED,"
-            conn.execute(f'CREATE VIRTUAL TABLE {table} USING fts5({columns}fts_tokens, tokenize="{tokenizer}")')
-    missing = store.get_meta("identifier_index_version") != "1"
-    if not (missing or rebuild):
-        return
-    if "facts_fts" in rebuild:
-        conn.executemany("INSERT INTO facts_fts(rowid,fact_id,user_id,agent_id,fts_tokens) VALUES (?,?,?,?,?)",
-                         ((*row[:4], tokenize_for_fts(row[4])) for row in conn.execute(
-                             "SELECT rowid,id,user_id,agent_id,plain FROM facts")))
-    if missing or "raw_turns_fts" in rebuild:
-        conn.execute("DELETE FROM raw_turns_fts")
-        conn.executemany("INSERT INTO raw_turns_fts(rowid,fts_tokens) VALUES (?,?)",
-                         ((row[0], tokenize_for_fts(row[1])) for row in conn.execute("SELECT turn_id,text FROM raw_turns")))
-    if missing:
-        for row in conn.execute("SELECT id,plain FROM facts"):
-            store.index_identifiers(row[0], row[1])
-    store.set_meta("identifier_index_version", "1")
+from agentmem_core.storage.raw_first import RawFirstStore, open_raw_first_store
 
 
-def migrate_lifecycle(store):
-    if store.get_meta("lifecycle_schema_version") == "1":
-        return
-    conn = store.conn
-    fields = {
-        "memory_type": "TEXT NOT NULL DEFAULT 'fact' CHECK(memory_type IN ('fact','observation','procedural'))",
-        "confidence": "REAL NOT NULL DEFAULT 1.0", "derived_from_ids": "TEXT NOT NULL DEFAULT '[]'",
-        "is_constraint": "INTEGER NOT NULL DEFAULT 0", "tier": "TEXT NOT NULL DEFAULT 'hot' CHECK(tier IN ('hot','cold'))",
-        "last_accessed_at": "REAL", "content_hash": "TEXT", "mention_count": "INTEGER NOT NULL DEFAULT 1",
-        "tool_call_ids": "TEXT NOT NULL DEFAULT '[]'", "trigger_text": "TEXT NOT NULL DEFAULT ''",
-        "success_count": "INTEGER NOT NULL DEFAULT 0",
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _decode_json(val: Any, default: Any):
+    if val is None or val == "":
+        return default
+    if not isinstance(val, str):
+        return val
+    try:
+        return json.loads(val)
+    except Exception:
+        return default
+
+
+def migrate_v1_to_raw_first(
+    source_db: str | Path,
+    target_db: str | Path,
+    *,
+    embedder=None,
+) -> dict[str, Any]:
+    """Migrate a legacy v1 SQLite database into a fresh 6+1 table Raw-First store.
+
+    Preserves raw turns, facts/rules/observations/procedures, code anchors, working tasks & items,
+    tool call logs, and core profile snapshots without modifying ``source_db``.
+    """
+    src_path = Path(source_db).expanduser().resolve()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"source v1 SQLite database not found: {src_path}")
+
+    src = sqlite3.connect(str(src_path))
+    src.row_factory = sqlite3.Row
+    counts: dict[str, int] = {
+        "turns_migrated": 0,
+        "facts_migrated": 0,
+        "anchors_migrated": 0,
+        "tasks_migrated": 0,
+        "task_items_migrated": 0,
+        "tool_calls_migrated": 0,
+        "core_profiles_migrated": 0,
     }
-    for table, columns in (("facts", fields), ("raw_turns", {"extraction_state": "TEXT NOT NULL DEFAULT 'done'"}),
-                           ("fact_entities", {"tier": "TEXT NOT NULL DEFAULT 'hot'"})):
-        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        for name, definition in columns.items():
-            if name not in existing:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_scope_hash ON facts(user_id,agent_id,content_hash,tier,status,session_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_scope_tier ON facts(user_id,agent_id,tier,status,session_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_event_time_hot ON facts(user_id,agent_id,event_time_start) WHERE tier='hot'")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_fe_hot ON fact_entities(user_id,agent_id,key_type,entity_norm) WHERE tier='hot'")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_pending ON raw_turns(user_id,agent_id,session_id,extraction_state,turn_id)")
-    conn.executemany("UPDATE facts SET content_hash=?,is_constraint=? WHERE id=?",
-                     [(content_hash(row["plain"]), int(is_constraint(row["plain"])), row["id"])
-                      for row in conn.execute("SELECT id,plain FROM facts WHERE content_hash IS NULL")])
-    store.set_meta("lifecycle_schema_version", "1")
+    try:
+        target = open_raw_first_store(str(target_db), embedder=embedder)
+        with closing(target):
+            turn_id_map: dict[int, int] = {}
+            fact_id_map: dict[str, str] = {}
 
+            # 1. raw_turns -> Table 1 (+ FTS5, vectors, exact_identifiers), idempotent by idempotency_key
+            if _table_exists(src, "raw_turns"):
+                src_cols = {r[1] for r in src.execute("PRAGMA table_info(raw_turns)").fetchall()}
+                rows = src.execute("SELECT * FROM raw_turns ORDER BY turn_id ASC").fetchall()
+                with target.transaction():
+                    for row in rows:
+                        r = dict(row)
+                        old_tid = int(r["turn_id"])
+                        idem = f"v1_turn:{old_tid}"
+                        existing = target.conn.execute(
+                            "SELECT turn_id FROM raw_turns WHERE idempotency_key=? LIMIT 1",
+                            (idem,),
+                        ).fetchone()
+                        if existing is not None:
+                            turn_id_map[old_tid] = int(existing["turn_id"])
+                            continue
+                        text = str(r.get("text") or "")
+                        user_id = str(r.get("user_id") or "default")
+                        agent_id = str(r.get("agent_id") or "default")
+                        session_id = str(r.get("session_id") or "default")
+                        ev_ts = float(r.get("event_ts") or r.get("ingest_ts") or time.time())
+                        in_ts = float(r.get("ingest_ts") or ev_ts)
+                        ext_state = str(r.get("extraction_state") or "done") if "extraction_state" in src_cols else "done"
+                        status = "buffered" if ext_state == "buffered" else str(r.get("status") or "active")
+                        new_tid = target.append_raw_turn(
+                            text=text,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            role=str(r.get("role") or "user"),
+                            speaker=r.get("speaker"),
+                            event_ts=ev_ts,
+                            ingest_ts=in_ts,
+                            mention_time=float(r["mention_time"]) if r.get("mention_time") is not None else ev_ts,
+                            status=status,
+                            scope_key=str(r.get("scope_key") or f"user:{user_id}"),
+                            idempotency_key=idem,
+                            metadata={"migrated_from_turn_id": old_tid},
+                        )
+                        turn_id_map[old_tid] = new_tid
+                        counts["turns_migrated"] += 1
 
-def migrate_observation_rows(store):
-    if store.get_meta("lifecycle_sources_migrated") == "1":
-        return
-    conn = store.conn
-    for row in conn.execute("SELECT * FROM observations ORDER BY created_at,id").fetchall():
-        scope = (row["user_id"], row["agent_id"], "default")
-        block = store.create_block("Observations", row["created_at"], scope=scope)
-        data = store._version_data(fact_id=row["id"], block_id=block, seq=1, scope=scope, formatted=row["content"],
-                                   plain=row["content"], attribute="", value="", surprise=.25, layout=None, isolated=False,
-                                   is_conflict=False, role="assistant", ingest_time=row["created_at"], event_time_start=None,
-                                   status="active" if row["status"] == "active" else "deleted",
-                                   valid_until=None if row["status"] == "active" else row["updated_at"],
-                                   source_turn_ids=json.loads(row["source_turn_ids"]))
-        data.update(memory_type="observation", confidence=row["confidence"], derived_from_ids=row["derived_from_fact_ids"])
-        store._insert_version(data, (), offline=True)
-    conn.execute("DELETE FROM observations")
-    for row in conn.execute("SELECT key,value FROM meta WHERE key LIKE 'core_snapshot:%'").fetchall():
-        user_id, agent_id = json.loads(row["key"].split(":", 1)[1])
-        snapshot = json.loads(row["value"])
-        store.set_core_snapshot(**snapshot, user_id=user_id, agent_id=agent_id)
-    store.set_meta("lifecycle_sources_migrated", "1")
+            # 2. facts (or memory_rules) -> Table 2 (+ FTS5, vectors, exact_identifiers), idempotent by rule_id
+            fact_table = "facts" if _table_exists(src, "facts") else ("memory_rules" if _table_exists(src, "memory_rules") else None)
+            if fact_table:
+                rows = src.execute(f"SELECT * FROM {fact_table} ORDER BY ingest_time ASC, id ASC").fetchall()
+                for row in rows:
+                    r = dict(row)
+                    old_fid = str(r["id"])
+                    if r.get("status") == "deleted":
+                        continue
+                    user_id = str(r.get("user_id") or "default")
+                    agent_id = str(r.get("agent_id") or "default")
+                    session_id = str(r.get("session_id") or "default")
+                    plain = str(r.get("plain") or r.get("formatted") or "").strip()
+                    if not plain:
+                        continue
+                    raw_turns = _decode_json(r.get("source_turn_ids"), [])
+                    mapped_turns = [turn_id_map.get(int(t), int(t)) for t in raw_turns if str(t).isdigit()]
+                    mem_type = str(r.get("memory_type") or "fact")
+                    ep_scope = str(r.get("epistemic_scope") or ("procedural" if mem_type == "procedural" else "world"))
+                    kind = "rule" if mem_type == "procedural" else ("belief" if mem_type == "observation" else "world")
+                    ingest_t = float(r.get("ingest_time") or time.time())
+                    ev_t = float(r.get("event_time_start") or ingest_t)
+                    tc_ids = _decode_json(r.get("tool_call_ids"), [])
+                    st = str(r.get("status") or "active")
+                    with target.transaction():
+                        rec = target.insert_rule(
+                            rule_id=old_fid,
+                            plain=plain,
+                            title=str(r.get("title") or plain[:64]),
+                            kind=kind,
+                            memory_type=mem_type,
+                            epistemic_scope=ep_scope,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            scope_key=str(r.get("scope_key") or f"user:{user_id}"),
+                            vfs_path=r.get("vfs_path"),
+                            trigger_text=str(r.get("trigger_text") or ""),
+                            confidence=float(r.get("confidence") if r.get("confidence") is not None else 0.85),
+                            is_constraint=bool(r.get("is_constraint")),
+                            always_active=bool(r.get("always_active")),
+                            status=st,
+                            ingest_time=ingest_t,
+                            event_time_start=ev_t,
+                            source_turn_ids=mapped_turns,
+                            derived_from_ids=[fact_id_map.get(str(d), str(d)) for d in _decode_json(r.get("derived_from_ids"), [])],
+                            tool_call_ids=tc_ids,
+                            root_fact_id=fact_id_map.get(str(r["root_fact_id"]), str(r["root_fact_id"])) if r.get("root_fact_id") else None,
+                            supersedes_id=fact_id_map.get(str(r["supersedes_id"]), str(r["supersedes_id"])) if r.get("supersedes_id") else None,
+                            valid_from=float(r["valid_from"]) if r.get("valid_from") is not None else None,
+                            valid_until=float(r["valid_until"]) if r.get("valid_until") is not None else None,
+                            expires_at=float(r["expires_at"]) if r.get("expires_at") is not None else None,
+                        )
+                        new_fid = rec["id"]
+                        fact_id_map[old_fid] = new_fid
+                        tier = str(r.get("tier") or "hot")
+                        hits = int(r.get("hit_count") or 0)
+                        succ = int(r.get("success_count") or 0)
+                        stale = int(bool(r.get("is_stale")))
+                        target.conn.execute(
+                            "UPDATE memory_rules SET status=?, tier=?, hit_count=?, success_count=?, is_stale=? WHERE id=?",
+                            (st, tier, hits, succ, stale, new_fid),
+                        )
+                    counts["facts_migrated"] += 1
 
+            # 3. fact_code_anchors -> Table 6
+            if _table_exists(src, "fact_code_anchors"):
+                rows = src.execute("SELECT * FROM fact_code_anchors").fetchall()
+                with target.transaction():
+                    for row in rows:
+                        r = dict(row)
+                        fid = fact_id_map.get(str(r["fact_id"]), str(r["fact_id"]))
+                        target.conn.execute(
+                            """INSERT OR IGNORE INTO fact_code_anchors(
+                                   anchor_id, fact_id, user_id, agent_id, scope_key, anchor_type,
+                                   file_path, symbol_name, line_start, line_end, content_hash,
+                                   version_spec, commit_sha, status, created_at, verified_at
+                               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                r["anchor_id"],
+                                fid,
+                                r["user_id"],
+                                r["agent_id"],
+                                r.get("scope_key") or "global",
+                                r["anchor_type"],
+                                r["file_path"],
+                                r.get("symbol_name") or "",
+                                r.get("line_start"),
+                                r.get("line_end"),
+                                r.get("content_hash") or "",
+                                r.get("version_spec") or "",
+                                r.get("commit_sha") or "",
+                                r.get("status") or "fresh",
+                                float(r.get("created_at") or time.time()),
+                                float(r.get("verified_at") or time.time()),
+                            ),
+                        )
+                        counts["anchors_migrated"] += 1
 
-def migrate_legacy(store):
-    conn = store.conn
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for table in ("blocks",):
-        if table not in tables:
-            continue
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        for column in ("user_id", "agent_id", "session_id"):
-            if column not in columns:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'default'")
-    if not tables.intersection({"ingest", "lines", "line_history", "line_zkeys"}):
-        return
+            # 4. working_tasks & working_items -> Table 7 (runtime_state)
+            if _table_exists(src, "working_tasks"):
+                for row in src.execute("SELECT * FROM working_tasks").fetchall():
+                    r = dict(row)
+                    key = (r["user_id"], r["agent_id"], r["session_id"], r["task_id"])
+                    target.create_task(key, r["goal"], float(r["created_at"]), r.get("expires_at"))
+                    target.set_task_state(key, r["status"], _decode_json(r.get("checkpoint_json"), {}), float(r["updated_at"]))
+                    counts["tasks_migrated"] += 1
+            if _table_exists(src, "working_items"):
+                for row in src.execute("SELECT * FROM working_items ORDER BY created_at ASC").fetchall():
+                    r = dict(row)
+                    key = (r["user_id"], r["agent_id"], r["session_id"], r["task_id"])
+                    if any(it.get("item_id") == r["item_id"] for it in target.task_items(key, limit=1000)):
+                        continue
+                    target.insert_task_item(
+                        key,
+                        r["item_id"],
+                        r["item_type"],
+                        r["content"],
+                        _decode_json(r.get("source_refs_json"), []),
+                        float(r["created_at"]),
+                    )
+                    if r.get("verification_status") and r["verification_status"] != "unverified":
+                        st_id = r.get("support_turn_id")
+                        sf_id = r.get("support_fact_id")
+                        target.verify_task_item(
+                            key,
+                            r["item_id"],
+                            r["verification_status"],
+                            _decode_json(r.get("verifier_ref_json"), None),
+                            turn_id_map.get(int(st_id), int(st_id)) if st_id is not None else None,
+                            fact_id_map.get(str(sf_id), str(sf_id)) if sf_id is not None else None,
+                        )
+                    if r.get("promoted_fact_id"):
+                        pf = fact_id_map.get(str(r["promoted_fact_id"]), str(r["promoted_fact_id"]))
+                        target.promote_task_item(key, r["item_id"], pf)
+                    counts["task_items_migrated"] += 1
 
-    def legacy_rows(table):
-        return (dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")) if table in tables else ()
+            # 5. tool_calls -> Table 7 (runtime_state), idempotent by tool_call_id
+            if _table_exists(src, "tool_calls"):
+                for row in src.execute("SELECT * FROM tool_calls ORDER BY seq ASC").fetchall():
+                    r = dict(row)
+                    scope_tc = (r["user_id"], r["agent_id"], r["session_id"])
+                    if target.tool_calls((r["user_id"], r["agent_id"], None), call_id=r["tool_call_id"]):
+                        continue
+                    stids = [turn_id_map.get(int(t), int(t)) for t in _decode_json(r.get("source_turn_ids"), []) if str(t).isdigit()]
+                    dids = [fact_id_map.get(str(f), str(f)) for f in _decode_json(r.get("derived_from_ids"), [])]
+                    target.record_tool_call(
+                        scope_tc,
+                        tool_call_id=r["tool_call_id"],
+                        trigger_text=r.get("trigger_text") or "",
+                        technique=r.get("technique") or "",
+                        success=bool(r.get("success")),
+                        source_turn_ids=stids,
+                        derived_from_ids=dids,
+                        created_at=float(r.get("created_at") or time.time()),
+                        task_id=r.get("task_id"),
+                    )
+                    counts["tool_calls_migrated"] += 1
 
-    def scope(row):
-        return tuple(row.get(name, "default") for name in ("user_id", "agent_id", "session_id"))
+            # 6. core_profiles & legacy meta core_snapshot -> Table 7 (runtime_state)
+            if _table_exists(src, "core_profiles"):
+                for row in src.execute("SELECT * FROM core_profiles").fetchall():
+                    r = dict(row)
+                    target.set_core_snapshot(
+                        r.get("profile_text") or "",
+                        _decode_json(r.get("procedural_rules"), []),
+                        user_id=r["user_id"],
+                        agent_id=r["agent_id"],
+                        updated_at=float(r.get("updated_at") or time.time()),
+                    )
+                    counts["core_profiles_migrated"] += 1
+            if _table_exists(src, "meta"):
+                for row in src.execute("SELECT key, value FROM meta WHERE key LIKE 'core_snapshot:%'").fetchall():
+                    k = str(row["key"])
+                    pair = _decode_json(k.split(":", 1)[1], ["default", "default"])
+                    uid = str(pair[0]) if isinstance(pair, list) and pair else "default"
+                    aid = str(pair[1]) if isinstance(pair, list) and len(pair) > 1 else "default"
+                    snap = _decode_json(row["value"], {})
+                    if isinstance(snap, dict):
+                        target.set_core_snapshot(
+                            str(snap.get("core_profile") or ""),
+                            list(snap.get("procedural_rules") or ()),
+                            user_id=uid,
+                            agent_id=aid,
+                        )
+                        counts["core_profiles_migrated"] += 1
 
-    conn.execute("DELETE FROM meta WHERE key LIKE 'history_tokens:%'")
-    exact_sources, tagged_sources = defaultdict(list), defaultdict(list)
-    for turn in legacy_rows("ingest"):
-        stamp = turn.get("created_at")
-        if stamp is None:
-            stamp = turn.get("ts")
-        if stamp is None:
-            stamp = 0.0
-        owner = scope(turn)
-        turn_id = store.append_turn(turn["text"], stamp, scope=owner, role=turn.get("role", "user"),
-                                    event_ts=turn.get("event_time"))
-        exact_sources[(owner, stamp, strip_step_tags(turn["text"]))].append(turn_id)
-        for step in step_ids_in(turn["text"]):
-            tagged_sources[(owner, step)].append(turn_id)
+            # 7. legacy observations table -> Table 2 (memory_rules kind='belief', memory_type='observation', idempotent!)
+            if _table_exists(src, "observations"):
+                for row in src.execute("SELECT * FROM observations ORDER BY created_at ASC, id ASC").fetchall():
+                    r = dict(row)
+                    oid = str(r["id"])
+                    if r.get("status") == "deleted":
+                        continue
+                    uid = str(r.get("user_id") or "default")
+                    aid = str(r.get("agent_id") or "default")
+                    content = str(r.get("content") or "").strip()
+                    if not content:
+                        continue
+                    dids = [fact_id_map.get(str(d), str(d)) for d in _decode_json(r.get("derived_from_fact_ids"), [])]
+                    stids = [turn_id_map.get(int(t), int(t)) for t in _decode_json(r.get("source_turn_ids"), []) if str(t).isdigit()]
+                    ts = float(r.get("created_at") or time.time())
+                    with target.transaction():
+                        target.insert_rule(
+                            rule_id=oid,
+                            plain=content,
+                            title=f"Observation: {content[:48]}",
+                            kind="belief",
+                            memory_type="observation",
+                            epistemic_scope="observation",
+                            user_id=uid,
+                            agent_id=aid,
+                            session_id="default",
+                            scope_key=f"user:{uid}",
+                            confidence=float(r.get("confidence") if r.get("confidence") is not None else 0.85),
+                            ingest_time=ts,
+                            event_time_start=ts,
+                            source_turn_ids=stids,
+                            derived_from_ids=dids,
+                        )
+                    counts["facts_migrated"] += 1
 
-    keys, history = defaultdict(list), defaultdict(list)
-    for row in legacy_rows("line_zkeys"):
-        keys[row["line_id"]].append(row["zkey"])
-    for row in legacy_rows("line_history"):
-        history[row["line_id"]].append(row)
-
-    lines = list(legacy_rows("lines"))
-    orphan_history = set(history) - {line["id"] for line in lines}
-    if orphan_history:
-        raise ValueError("Legacy archive contains revisions without their parent line; migration stopped")
-    for line in lines:
-        root = line["id"]
-        owner = scope(line)
-        active = bool(line.get("active", 1))
-        revision = line.get("revision", 0)
-        older = {row["revision"]: row for row in history[root] if row["revision"] < revision}
-        versions = [(older[number], "superseded", number) for number in sorted(older)]
-        versions.append((line, "active" if active else "deleted", revision))
-        predecessor = None
-        turns, steps = [], []
-        for row, status, number in versions:
-            stamp = (row.get("updated_at") if row is line else row.get("t_start"))
-            if stamp is None:
-                stamp = line.get("created_at") or 0.0
-            current_steps = merge_step_ids(json.loads(row.get("source_step_ids") or "[]"),
-                                           step_ids_in(row["plain"]), step_ids_in(row["formatted"]))
-            verified = [ids[0] for step in current_steps if len(ids := tagged_sources[(owner, step)]) == 1]
-            exact = exact_sources[(owner, stamp, strip_step_tags(row["plain"]))]
-            if len(exact) == 1:
-                verified.extend(exact)
-            turns, steps = merge_step_ids(turns, verified), merge_step_ids(steps, current_steps)
-            fact_id = root if predecessor is None else f"{root}#{number}"
-            valid_until = row.get("valid_until")
-            if valid_until is None:
-                valid_until = row.get("t_end")
-            if status != "active" and valid_until is None:
-                valid_until = stamp
-            data = store._version_data(fact_id=fact_id, block_id=line["block_id"], seq=line["seq"], scope=owner,
-                                       formatted=row["formatted"], plain=row["plain"], attribute=row.get("attribute"),
-                                       value=row.get("value"), surprise=row.get("surprise"), layout=row.get("layout"),
-                                       isolated=row.get("isolated", line.get("isolated")), is_conflict=row.get("is_conflict", False),
-                                       role=row.get("role", line.get("role", "user")), event_time_start=row.get("event_time"),
-                                       ingest_time=stamp, source_turn_ids=turns, source_step_ids=steps, status=status,
-                                       revision=number, supersedes_id=predecessor, root_fact_id=root,
-                                       valid_until=valid_until, hit_count=row.get("hit_count", 0))
-            store._insert_version(data, keys[root] if row is line else json.loads(row.get("zkeys") or "[]"), offline=True)
-            predecessor = fact_id
-    for prefix, table in (("l", "facts"), ("b", "blocks")):
-        allocated = [int(row[0][1:]) for row in conn.execute(f"SELECT id FROM {table}")
-                     if row[0].startswith(prefix) and row[0][1:].isdigit()]
-        store.set_meta(f"seq_{prefix}", str(max([int(store.get_meta(f"seq_{prefix}") or 0), *allocated])))
-    for old in ("line_zkeys", "line_history", "lines", "ingest"):
-        if old in tables:
-            conn.execute(f"DROP TABLE {old}")
+            health = target.health_check()
+            return {
+                "ok": True,
+                "source_db": str(src_path),
+                "target_db": str(target_db),
+                "target_schema": health["schema"],
+                "target_tables": health["tables"],
+                **counts,
+            }
+    finally:
+        src.close()

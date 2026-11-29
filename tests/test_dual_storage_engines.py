@@ -1,4 +1,5 @@
-"""Contract, security, rollback, ANN index, and extension-tier tests for dual storage engines."""
+"""Contract, security, rollback, ANN index, and extension-tier tests for unified 6+1 storage backends."""
+from collections import OrderedDict
 from contextlib import closing
 from unittest.mock import patch
 
@@ -24,8 +25,9 @@ def test_lance_hybrid_parity_and_uri_schemes(tmp_path, scheme):
         exercise(store)
         health = store.health_check()
         assert health["ok"] and health["backend"] == "sqlite+lancedb"
-        assert health["vector"] in {"lancedb-arrow", "lancedb-ivf-rq"}
-        assert "fact_vectors_512" in health["lance_tables"]
+        assert health["schema"] == "raw-first-6+1-tables"
+        assert health["vector"] in {"lancedb-arrow", "lancedb-ann"}
+        assert any(t.startswith("mem_vecs_512_") for t in health["lance_tables"])
 
 
 def test_lance_hybrid_workspace_survives_reopen(tmp_path):
@@ -41,8 +43,18 @@ def test_lance_hybrid_rollback_external_writes_and_injection_safety(tmp_path):
 
     def put(store, text, scope=("alice", "agent", "s1")):
         with store.transaction():
-            block = store.create_block("Atlas", 1, scope=scope)
-            return store.insert_fact(block_id=block, formatted=text, plain=text, ingest_time=1, scope=scope)
+            rec = store.insert_rule(
+                plain=text,
+                title=text,
+                kind="world",
+                memory_type="fact",
+                epistemic_scope="world",
+                user_id=scope[0],
+                agent_id=scope[1],
+                session_id=scope[2],
+                ingest_time=1,
+            )
+            return rec["id"]
 
     with closing(open_store(uri)) as store:
         kept = put(store, "Atlas cobalt blueprint")
@@ -63,29 +75,28 @@ def test_lance_hybrid_rollback_external_writes_and_injection_safety(tmp_path):
             store.search_vector_topk("cobalt", user_id="alice\x00", agent_id="agent", ids_only=True)
 
         # External raw SQLite write must be detected via PRAGMA data_version and reconciled.
-        with closing(open_store(base / "ledger.db")) as raw_sqlite:
+        with closing(open_store(base / "memory.db")) as raw_sqlite:
             external = put(raw_sqlite, "Atlas crimson external")
         hits = store.search_vector_topk("crimson", user_id="alice", agent_id="agent", ids_only=True)
         assert hits and hits[0]["id"] == external
 
 
-def test_lance_hybrid_builds_rabitq_ivf_rq_ann_and_fts_index(tmp_path):
+def test_lance_hybrid_builds_ann_index_and_searches(tmp_path):
     pytest.importorskip("lancedb")
     uri = f"lancedb:///{tmp_path / 'ann_test'}"
     with closing(open_store(uri)) as store:
         with store.transaction():
-            block = store.create_block("Scale", 1)
             target_id = None
             for idx in range(300):
                 text = f"Archive record ITEM_{idx:04d} tracks subsystem node_{idx % 17} telemetry."
-                fid = store.insert_fact(block_id=block, formatted=text, plain=text, ingest_time=float(idx))
+                rec = store.insert_rule(plain=text, title=text[:48], kind="world", memory_type="fact", epistemic_scope="world", ingest_time=float(idx))
                 if idx == 142:
-                    target_id = fid
+                    target_id = rec["id"]
         indexed = store.optimize_index(include_fts=True)
-        assert "fact_vectors_512" in indexed
+        assert any(t.startswith("mem_vecs_512_") for t in indexed)
         health = store.health_check()
-        assert health["vector"] == "lancedb-ivf-rq"
-        assert "fact_vectors_512" in health["ann_indexed"]
+        assert health["vector"] == "lancedb-ann"
+        assert any(t.startswith("mem_vecs_512_") for t in health["ann_indexed"])
         hits = store.search_vector_topk("ITEM_0142 telemetry", top_n=5, ids_only=True)
         assert any(row["id"] == target_id for row in hits)
 
@@ -103,11 +114,11 @@ def test_entity_key_index_matches_full_scan_parity(tmp_path):
             engine.add(text, timestamp=idx + 1, speaker="Alice Chen" if idx == 0 else None)
 
         queries = [
-            "What did Chen say about Alice?",          # non-adjacent multi-word Latin
-            "Does Bob watch a movie?",                 # plural folding: movies <-> movie
-            "老周对哪种防腐剂过敏？",                    # CJK substring
-            "Check A组 status for QUEUE_00421",         # mixed CJK + exact token
-            "Totally unrelated query xyz",             # zero hits
+            "What did Chen say about Alice?",
+            "Does Bob watch a movie?",
+            "老周对哪种防腐剂过敏？",
+            "Check A组 status for QUEUE_00421",
+            "Totally unrelated query xyz",
         ]
         for query in queries:
             full_keys = store.entity_keys()
@@ -115,14 +126,18 @@ def test_entity_key_index_matches_full_scan_parity(tmp_path):
             assert match_entities(query, cached_keys) == match_entities(query, full_keys)
 
 
-def test_write_path_candidate_blocks_avoids_full_snapshot(tmp_path):
-    engine = CognitiveMemoryEngine(tmp_path / "write_bounded.db")
-    with closing(engine.store) as store:
+def test_write_path_avoids_full_snapshot_on_unified_ingest(tmp_path):
+    from agentmem_core import UnifiedMemoryEngine
+
+    eng = UnifiedMemoryEngine(tmp_path / "write_bounded.db")
+    try:
         for idx in range(15):
-            engine.add(f"Project ITEM_{idx:03d} runs on node {idx}.", timestamp=idx + 1)
-        with patch.object(store, "snapshot", side_effect=AssertionError("full snapshot must not be called on write")):
-            result = engine.add("Project ITEM_003 moved to node 99.", timestamp=100)
-        assert result["operations"]
+            eng.ingest_turn(f"Project ITEM_{idx:03d} runs on node {idx}.", timestamp=idx + 1)
+        with patch.object(eng.store, "snapshot", side_effect=AssertionError("full snapshot must not be called on write")):
+            result = eng.ingest_turn("Project ITEM_003 moved to node 99.", timestamp=100)
+        assert result["turn_id"]
+    finally:
+        eng.close()
 
 
 def test_vector_view_amortized_append_reuses_backing_buffer():
@@ -157,7 +172,13 @@ class _SqlRecorder:
 def _fake_pg(*, pgvector=True, vchord=False, vectorscale=False, pg_search=False, vchord_bm25=False, trigram=True):
     store = PostgresStore.__new__(PostgresStore)
     store.embedder = store.fallback_embedder = HashedTfidfEmbedder()
-    store._write_vectors = None
+    store.lance_dir = None
+    store._vec_mem = {}
+    store._vec_loaded = set()
+    store._mat_cache = OrderedDict()
+    store._vec_version = 0
+    store._max_mat_cache_bytes = 64 * 1024 * 1024
+    store._mat_cache_bytes = 0
     store.pgvector = pgvector
     store.vchord = vchord
     store.vectorscale = vectorscale
@@ -176,14 +197,15 @@ def test_postgres_vchordrq_and_vchord_bm25_ddl_and_queries():
     assert "USING vchordrq ((vec::vector(512)) vector_cosine_ops)" in ddl
     assert "residual_quantization = true" in ddl
     assert "USING bm25 (bm25_tokens bm25_ops)" in ddl
-    assert "gin_trgm_ops" not in ddl  # skipped when native BM25 is active
+    assert "gin_trgm_ops" not in ddl
     health = store.health_check()
+    assert health["schema"] == "raw-first-6+1-tables"
     assert health["vector"] == "vchordrq" and health["lexical"] == "vchord_bm25" and not health["degraded"]
 
     opts = dict(user_id="alice", agent_id="agent", session_id="s", filters=RecallFilter(as_of=10), ids_only=True, top_n=7)
     store.search_lexical("Atlas", **opts)
     sql, _ = store.conn.calls[-1]
-    assert "<&> to_bm25query('idx_facts_fts_vchord_bm25'" in sql
+    assert "<&> to_bm25query('idx_memory_fts_vchord_bm25'" in sql
 
 
 def test_postgres_diskann_and_paradedb_pg_search_ddl_and_queries():
@@ -194,6 +216,7 @@ def test_postgres_diskann_and_paradedb_pg_search_ddl_and_queries():
     assert "USING bm25 (rowid, fts_tokens) WITH (key_field='rowid')" in ddl
     assert "gin_trgm_ops" not in ddl
     health = store.health_check()
+    assert health["schema"] == "raw-first-6+1-tables"
     assert health["vector"] == "diskann" and health["lexical"] == "pg_search" and not health["degraded"]
 
     opts = dict(user_id="alice", agent_id="agent", session_id="s", filters=RecallFilter(as_of=10), ids_only=True, top_n=7)
@@ -204,6 +227,6 @@ def test_postgres_diskann_and_paradedb_pg_search_ddl_and_queries():
 
 def test_postgres_vchord_lists_rejects_injection(monkeypatch):
     store = _fake_pg(pgvector=True, vchord=True)
-    monkeypatch.setenv("MEMENGINE_VCHORD_LISTS", "64; DROP TABLE facts")
+    monkeypatch.setenv("MEMENGINE_VCHORD_LISTS", "64; DROP TABLE memory_rules")
     with pytest.raises(ValueError, match="MEMENGINE_VCHORD_LISTS"):
         store._vchord_options()

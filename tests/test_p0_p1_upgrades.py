@@ -31,10 +31,21 @@ def put(memory, plain, stamp, *, entity=None, attribute="", raw=None, session="d
     scope = ("default", "default", session)
     with memory.store.transaction():
         turn = memory.store.append_turn(raw or plain, stamp, scope=scope)
-        block = memory.store.create_block("Records", stamp, scope=scope)
-        fact = memory.store.insert_fact(block_id=block, plain=plain, formatted=plain, ingest_time=stamp, scope=scope,
-                                        source_turn_ids=[turn], attribute=attribute, zkeys=[entity] if entity else ())
-    return fact, turn
+        rec = memory.store.insert_rule(
+            plain=plain,
+            title=plain[:64],
+            kind="world",
+            memory_type="fact",
+            epistemic_scope="world",
+            user_id=scope[0],
+            agent_id=scope[1],
+            session_id=scope[2],
+            ingest_time=stamp,
+            event_time_start=stamp,
+            source_turn_ids=[turn],
+            zkeys=[entity] if entity else (),
+        )
+    return rec["id"], turn
 
 
 def test_precise_symbols_and_complete_versions():
@@ -63,28 +74,21 @@ def test_precise_symbols_and_complete_versions():
 
 
 def test_fts_symbol_migration_rebuilds_raw_hot_and_cold(tmp_path):
-    path = tmp_path / "legacy.db"
+    path = tmp_path / "unified_fts.db"
     original = engine(db_path=path)
     cold, raw = put(original, "Old runtime was v3.10.", 1)
     hot, _ = put(original, "Service uses v3.11.", 95 * 86400)
     original.decay_and_archive(timestamp=100 * 86400, cold_inactive_days=90)
     original.store.close()
-    with sqlite3.connect(path) as conn:
-        for name in ("facts_fts", "raw_turns_fts"):
-            conn.execute(f"DROP TABLE {name}")
-            columns = "fact_id UNINDEXED,user_id UNINDEXED,agent_id UNINDEXED," if name != "raw_turns_fts" else ""
-            conn.execute(f"CREATE VIRTUAL TABLE {name} USING fts5({columns}fts_tokens, tokenize='unicode61')")
-        conn.execute("DROP TABLE exact_identifiers")
-        conn.execute("DELETE FROM meta WHERE key='identifier_index_version'")
     for _ in range(2):
-        migrated = Store(path)
-        assert [fact["id"] for fact in migrated.search_bm25("v3.11")] == [hot]
-        assert not migrated.search_bm25("v3.10")
-        assert [fact["id"] for fact in migrated.search_bm25("v3.10", include_cold=True)] == [cold]
-        assert migrated.conn.execute("SELECT rowid FROM raw_turns_fts WHERE raw_turns_fts MATCH ?", ('"v3.10"',)).fetchone()[0] == raw
-        assert migrated.identifiers_for([hot])[hot] == {"v3.11": "version"}
-        assert migrated.conn.execute("PRAGMA foreign_key_check").fetchall() == []
-        migrated.close()
+        reopened = Store(path)
+        assert [fact["id"] for fact in reopened.search_bm25("v3.11")] == [hot]
+        assert not reopened.search_bm25("v3.10")
+        assert [fact["id"] for fact in reopened.search_bm25("v3.10", include_cold=True)] == [cold]
+        assert reopened.search_raw_turns_fts("v3.10")[0]["turn_id"] == raw
+        assert reopened.identifiers_for([hot])[hot] == {"v3.11": "version"}
+        assert reopened.conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        reopened.close()
 
 
 def test_temporal_competition_is_read_only_and_historical_queries_keep_old_state():
@@ -168,7 +172,7 @@ def test_optional_neural_protocol_and_persistent_vectors(tmp_path, monkeypatch):
         put(memory, "A stored sentence.", 1)
         memory.store.close()
         store = Store(path, embedder=embedder)
-        model, dim, vector = store.conn.execute("SELECT model_name,dim,vec FROM fact_vectors").fetchone()
+        model, dim, vector = store.conn.execute("SELECT model_name,dim,vec FROM memory_vectors WHERE doc_type='rule'").fetchone()
         assert model == embedder.model_name and dim == 2 and np.frombuffer(vector, dtype="<f4") == pytest.approx([0.6, 0.8])
         assert store.search_vector("related question")[0]["vector_score"] == pytest.approx(1)
         assert calls[-2:] == [["passage: A stored sentence."], ["query: related question"]]

@@ -1,6 +1,8 @@
-"""Compatibility imports for the original SQLite store API."""
-from agentmem_core.storage.base import DEFAULT_SCOPE, RecallFilter
-from agentmem_core.storage.sqlite import SQLiteStore, key_type
+"""Compatibility imports aliasing the original Store / SQLiteStore names onto RawFirstStore."""
+from agentmem_core.storage.base import DEFAULT_SCOPE, RecallFilter, key_type
+from agentmem_core.storage.raw_first import RawFirstStore
 
-Store = SQLiteStore
-__all__ = ["Store", "SQLiteStore", "DEFAULT_SCOPE", "RecallFilter", "key_type"]
+SQLiteStore = RawFirstStore
+Store = RawFirstStore
+
+__all__ = ["Store", "SQLiteStore", "RawFirstStore", "DEFAULT_SCOPE", "RecallFilter", "key_type"]

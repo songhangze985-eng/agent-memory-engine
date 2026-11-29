@@ -16,10 +16,20 @@ from agentmem_core.textutil import estimate_tokens
 def put(store, plain, time, *, scope=("default", "default", "conversation"), role="user"):
     with store.transaction():
         raw = store.append_turn(plain, time, scope=scope, role=role)
-        block = store.create_block("Conversation", time, scope=scope)
-        fact = store.insert_fact(block_id=block, scope=scope, plain=plain, formatted=plain,
-                                 attribute="gateway", ingest_time=time, role=role, source_turn_ids=[raw])
-    return fact, raw
+        rec = store.insert_rule(
+            plain=plain,
+            title=plain[:64],
+            kind="world",
+            memory_type="fact",
+            epistemic_scope="world",
+            user_id=scope[0],
+            agent_id=scope[1],
+            session_id=scope[2],
+            ingest_time=time,
+            event_time_start=time,
+            source_turn_ids=[raw],
+        )
+    return rec["id"], raw
 
 
 def test_adjacent_reply_window_preserves_scope_without_legacy_fact_anchors(tmp_path):

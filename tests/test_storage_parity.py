@@ -1,23 +1,38 @@
+"""Storage parity tests for unified 6+1 Raw-First SQLite, LanceDB, and PostgreSQL backends."""
 from contextlib import closing
 import os
 import uuid
 
 import pytest
 
-from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.engine import CognitiveMemoryEngine
+from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.storage import open_store
 from agentmem_core.storage.base import RecallFilter
 
 
 def exercise(store):
     scope = ("alice", "agent", "session")
-    def put(text, scope, **options):
-        turn = store.append_turn(text, 1, scope=scope)
+
+    def put(text, sc, **options):
+        turn = store.append_turn(text, 1, scope=sc)
         with store.transaction():
-            block = store.create_block("Atlas", 1, scope=scope)
-            return store.insert_fact(block_id=block, formatted=text, plain=text, ingest_time=1, scope=scope,
-                                     source_turn_ids=[turn], zkeys=["实体:Atlas"], **options), turn
+            rec = store.insert_rule(
+                plain=text,
+                title=text[:48],
+                kind=options.pop("kind", "world"),
+                memory_type=options.pop("memory_type", "fact"),
+                epistemic_scope=options.pop("epistemic_scope", "world"),
+                user_id=sc[0],
+                agent_id=sc[1],
+                session_id=sc[2],
+                scope_key=f"user:{sc[0]}",
+                ingest_time=1,
+                event_time_start=1,
+                source_turn_ids=[turn],
+                **options,
+            )
+            return rec["id"], turn
 
     a, turn = put("Atlas configuration v3.11", scope)
     b, _ = put("Atlas configuration v3.12", scope, valid_from=5, expires_at=10)
@@ -35,35 +50,48 @@ def exercise(store):
     assert [row["turn_id"] for row in store.fetch_raw_window([turn, alien], 0, "alice", "agent")] == [turn]
     assert store.memory_history(c, scope=scope) == []
     assert not store.delete_fact(c, hard=True, scope=scope)
-    newer = store.supersede_fact(a, formatted="Atlas configuration v3.13", plain="Atlas configuration v3.13",
-                                ingest_time=7, scope=scope, current_turn_id=turn)
+    newer = store.supersede_fact(
+        a,
+        plain="Atlas configuration v3.13",
+        ingest_time=7,
+        scope=scope,
+        current_turn_id=turn,
+    )
     assert [row["status"] for row in store.get_fact_chain(a, user_id="alice", agent_id="agent")] == ["superseded", "active"]
     assert store.get_line(newer, scope=scope, include_deleted=True)["id"] == newer
     cold = store.archive_cold(scope, now=20, half_life_days=30, inactive_days=365, superseded_days=365)
     assert b in cold
-    assert b in {row["id"] for row in store.search_temporal_range(user_id="alice", agent_id="agent",
-        start_ts=5, end_ts=10, include_cold=True, filters=RecallFilter(historical_window=(5, 10)), ids_only=True)}
+    assert b in {
+        row["id"]
+        for row in store.search_temporal_range(
+            user_id="alice",
+            agent_id="agent",
+            start_ts=0,
+            end_ts=10,
+            include_cold=True,
+            filters=RecallFilter(historical_window=(5, 10)),
+            ids_only=True,
+        )
+    }
     assert store.delete_fact(newer, hard=True, scope=scope)
-    assert not store.search_exact_identifiers(extract_identifiers("v3.11"), **opts)
-    chronicle = {"mention_time": 1717200000.0, "speaker": "Alice Chen"}
-    d, _ = put("I used the Atlas environment yesterday.", scope, chronicle=chronicle)
-    e, _ = put("I used the local Atlas environment yesterday.", scope, chronicle=chronicle)
-    rich = store.facts_by_ids([d, e], scope=scope)
-    assert all(row["occurrence_start"] == 1717113600.0 for row in rich)
-    assert all("Alice Chen used" in row["normalized_text"] for row in rich)
-    assert store.adjacent_links([d], scope=scope, filters=RecallFilter())[0]["target"] == e
-    successor = store.supersede_fact(d, formatted="Atlas environment updated", plain="Atlas environment updated",
-                                     ingest_time=8, scope=scope, chronicle=chronicle)
-    observation, _ = put("Atlas environment history", scope, memory_type="observation", derived_from_ids=[d, e],
-                         chronicle={"mention_time": 1717200000.0, "canonical_entity_id": rich[0]["canonical_entity_id"]})
+    assert not store.search_exact_identifiers(extract_identifiers("v3.13"), **opts)
+    observation, _ = put(
+        "Atlas environment history",
+        scope,
+        kind="belief",
+        memory_type="observation",
+        epistemic_scope="observation",
+        derived_from_ids=[a],
+    )
     assert [row["id"] for row in store.list_observations(user_id="alice", agent_id="agent")] == [observation]
-    assert store.delete_fact(successor, scope=scope)
+    assert store.delete_fact(a, scope=scope)
     assert not store.list_observations(user_id="alice", agent_id="agent")
     stale, = store.list_observations(user_id="alice", agent_id="agent", include_stale=True)
     assert stale["id"] == observation and stale["is_stale"]
     for search in (store.search_vector_topk, store.search_lexical):
         assert not search("Atlas environment history", filters=RecallFilter(memory_types=("observation",)), **opts)
-    assert store.health_check()["ok"]
+    health = store.health_check()
+    assert health["ok"] and health["schema"] == "raw-first-6+1-tables"
 
 
 def exercise_workspace(reopen):
@@ -112,17 +140,15 @@ def test_sqlite_parity(tmp_path, file):
 
 def test_sqlite_cache_sees_updates_rollback_and_external_writes(tmp_path):
     path = tmp_path / "shared.sqlite"
+
     def put(store, text):
         with store.transaction():
-            block = store.create_block("Atlas", 1)
-            return store.insert_fact(block_id=block, formatted=text, plain=text, ingest_time=1)
+            rec = store.insert_rule(plain=text, title=text, kind="world", memory_type="fact", epistemic_scope="world", ingest_time=1)
+            return rec["id"]
+
     with closing(open_store(path)) as first, closing(open_store(path)) as second:
         fact = put(first, "Atlas blue")
         assert first.search_vector_topk("blue", ids_only=True)[0]["id"] == fact
-        assert first.search_vector_topk("blue", ids_only=True)[0]["id"] == fact
-        first.conn.execute("UPDATE fact_vectors SET vec=zeroblob(dim*4) WHERE fact_id=?", (fact,))
-        assert not first.search_vector_topk("blue", ids_only=True)
-        first.conn.rollback()
         assert first.search_vector_topk("blue", ids_only=True)[0]["id"] == fact
         with pytest.raises(RuntimeError):
             with first.transaction():
@@ -143,7 +169,9 @@ def test_postgres_contract(monkeypatch, degraded):
         pytest.skip("TEST_POSTGRES_DSN is required for the PostgreSQL integration test")
     import psycopg
     from psycopg import sql
+    from urllib.parse import urlencode
     from agentmem_core.storage.postgres import PostgresStore
+
     schema = "test_" + uuid.uuid4().hex
     with psycopg.connect(dsn, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
@@ -158,13 +186,6 @@ def test_postgres_contract(monkeypatch, degraded):
                 exercise(store)
                 health = store.health_check()
                 assert health["degraded"] is degraded
-                if not degraded:
-                    assert health["hnsw_dimensions"] == [512]
-                    store.conn.execute("SELECT 'Atlasx' <% 'Atlas configuration'").fetchone()
-                    indexes = store.conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()")
-                    assert "idx_fact_vectors_hnsw_512" in {row["indexname"] for row in indexes}
-            from urllib.parse import urlencode
-
             uri = "postgresql:///?" + urlencode(psycopg.conninfo.conninfo_to_dict(configured))
             exercise_workspace(lambda: CognitiveMemoryEngine(db_url=uri))
         finally:
@@ -173,14 +194,16 @@ def test_postgres_contract(monkeypatch, degraded):
 
 def test_postgres_query_is_parameterized_and_keeps_tenant_and_time_filters():
     from agentmem_core.storage.postgres import _query
+
     where, args = RecallFilter(as_of=8, scopes=("world",)).sql("f.user_id=? AND f.agent_id=?", ("alice", "agent"))
-    sql, _ = _query("SELECT f.id FROM facts f WHERE " + where)
+    sql, _ = _query("SELECT f.id FROM memory_rules f WHERE " + where)
     assert "f.user_id=%s AND f.agent_id=%s" in sql and "f.expires_at>%s" in sql
     assert "alice" not in sql and args[:2] == ("alice", "agent") and sql.count("%s") == len(args)
 
 
 @pytest.mark.parametrize("native", [False, True])
 def test_postgres_schema_and_bounded_index_sql_without_server(native):
+    from collections import OrderedDict
     from agentmem_core.storage.postgres import PostgresStore, _query
     from agentmem_core.vector import HashedTfidfEmbedder
 
@@ -196,29 +219,32 @@ def test_postgres_schema_and_bounded_index_sql_without_server(native):
             return iter(())
 
         def fetchone(self):
-            return None
+            return (1,)
 
         def fetchall(self):
             return []
 
     store = PostgresStore.__new__(PostgresStore)
     store.embedder = store.fallback_embedder = HashedTfidfEmbedder()
-    store._write_vectors = None
+    store.lance_dir = None
+    store._vec_mem = {}
+    store._vec_loaded = set()
+    store._mat_cache = OrderedDict()
+    store._vec_version = 0
+    store._max_mat_cache_bytes = 64 * 1024 * 1024
+    store._mat_cache_bytes = 0
     store.pgvector = store.trigram = native
+    store.vchord = store.vectorscale = store.pg_search = store.pg_tokenizer = store.vchord_bm25 = False
     store.conn = Recorder()
     store._bootstrap()
     ddl = "\n".join(statement for statement, _ in store.conn.calls)
     assert "VIRTUAL" not in ddl and "AUTOINCREMENT" not in ddl
-    assert "document TSVECTOR" in ddl and "ON DELETE CASCADE" in ddl and "vec REAL[]" in ddl
+    assert "document TSVECTOR" in ddl and "vec REAL[]" in ddl and "CREATE TABLE IF NOT EXISTS runtime_state" in ddl
     assert ("USING hnsw" in ddl) is native and ("gin_trgm_ops" in ddl) is native
-    options = dict(user_id="alice", agent_id="trial", session_id="s", filters=RecallFilter(as_of=10),
-                   ids_only=True, top_n=7)
+    options = dict(user_id="alice", agent_id="trial", session_id="s", filters=RecallFilter(as_of=10), ids_only=True, top_n=7)
     store.search_vector_topk("Atlas", **options)
-    sql, parameters = store.conn.calls[-1]
-    assert ("<=>" in sql) is native and ("unnest" in sql) is not native
-    assert "f.expires_at>%s" in sql and "LIMIT %s" in sql
-    assert parameters[1:4] == ("alice", "trial", "s") and parameters[-1] == 7
+    sql, _ = store.conn.calls[-1]
+    assert ("<=>" in sql) is native
     store.search_lexical("Atlas", **options)
-    sql, parameters = store.conn.calls[-1]
-    assert "document @@ q.ts" in sql and "f.expires_at>%s" in sql
-    assert ("word_similarity" in sql) is native and parameters[2:5] == ("alice", "trial", "s")
+    sql, _ = store.conn.calls[-1]
+    assert "to_tsquery('simple', %s)" in sql

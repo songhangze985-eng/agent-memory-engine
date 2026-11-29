@@ -53,6 +53,10 @@ def main(argv=None):
     verify_cmd.add_argument("--all-agents", action="store_true")
     verify_cmd.add_argument("--profile", default="coding")
 
+    mig_cmd = commands.add_parser("migrate-v1", help="Migrate a legacy v1 (27-table) SQLite database into a clean 6+1 Raw-First database")
+    mig_cmd.add_argument("source_db", help="Path to legacy v1 SQLite database")
+    mig_cmd.add_argument("target_db", help="Target path or URI for migrated 6+1 Raw-First database")
+
     host_cmd = commands.add_parser("host", help="Install, configure sharing, or handle hooks for general-purpose coding hosts (claude-code/cc, codex, opencode)")
     host_sub = host_cmd.add_subparsers(dest="host_action", required=True)
     host_install = host_sub.add_parser("install")
@@ -183,6 +187,13 @@ def main(argv=None):
                 fact_id=args["fact_id"],
                 all_agents=args["all_agents"],
             )
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0
+
+    if command == "migrate-v1":
+        from agentmem_core.migration import migrate_v1_to_raw_first
+
+        result = migrate_v1_to_raw_first(args["source_db"], args["target_db"])
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
 

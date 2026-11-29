@@ -43,7 +43,6 @@ def run(seed=42, backend="hashed"):
     engine = make_engine("mock", backend=backend)
     rows = []
     with closing(engine.store), engine.store.transaction():
-        block = engine.store.create_block("Technical release records", 0)
         ids = {}
         for ordinal, (kind, literal) in enumerate(corpus, 1):
             body = ("For the release configuration, debug workflow, compatibility and recovery procedure, "
@@ -51,8 +50,9 @@ def run(seed=42, backend="hashed"):
             if ordinal % 3 == 0:
                 body = f"{literal} verified option {ordinal}."
             turn_id = engine.store.append_turn(body, ordinal)
-            ids[kind, literal] = engine.store.insert_fact(block_id=block, formatted=body, plain=body,
-                                                           ingest_time=ordinal, source_turn_ids=[turn_id])
+            ids[kind, literal] = engine.store.insert_rule(plain=body, title=body[:64], kind="world", memory_type="fact",
+                                                          epistemic_scope="world", ingest_time=ordinal,
+                                                          event_time_start=ordinal, source_turn_ids=[turn_id])["id"]
         for kind, literal in [*corpus, *(("missing_version", literal) for literal in _ABSENT)]:
             gold = ids.get((kind, literal))
             version = _norm(literal) if kind in {"version", "missing_version"} else None

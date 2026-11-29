@@ -34,12 +34,11 @@ class _Evil(MockLLMClient):
 def _snapshot(engine: CognitiveMemoryEngine):
     lines = [
         (line["id"], line["plain"], tuple(line["zkeys"]), line["revision"])
-        for block in engine.store.active_snapshot()
-        for line in block["lines"]
+        for line in engine.store.snapshot(include_superseded=False)
     ]
     return {
         "lines": lines,
-        "keys": sorted(engine.store.z_index()),
+        "keys": sorted(engine.store.entity_keys()),
         "pending": len(engine.pending),
         "control": (engine.origin, engine.radius),
     }

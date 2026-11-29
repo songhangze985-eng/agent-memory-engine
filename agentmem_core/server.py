@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from secrets import compare_digest
-from threading import RLock
+from threading import RLock, local
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
@@ -211,6 +211,87 @@ class VFSRollback(Owner):
     dream_batch_id: str | None = None
 
 
+class ReleasableRLock:
+    """Reentrant lock that can temporarily yield ownership around blocking remote LLM / network I/O."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._tls = local()
+
+    def _depth(self) -> int:
+        return int(getattr(self._tls, "depth", 0))
+
+    def acquire(self) -> bool:
+        ok = self._lock.acquire()
+        if ok:
+            self._tls.depth = self._depth() + 1
+        return ok
+
+    def release(self) -> None:
+        self._tls.depth = max(0, self._depth() - 1)
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+    @contextmanager
+    def release_for_io(self):
+        """Release all reentrant holds on the current thread across blocking I/O, then re-acquire."""
+        held = self._depth()
+        for _ in range(held):
+            self._lock.release()
+        self._tls.depth = 0
+        try:
+            yield
+        finally:
+            for _ in range(held):
+                self._lock.acquire()
+            self._tls.depth = held
+
+
+def _wrap_llm_for_lock(llm, lock: ReleasableRLock):
+    from agentmem_core.llm import MockLLMClient
+
+    if llm is None or getattr(llm, "_releases_server_lock", False):
+        return llm
+
+    if isinstance(llm, MockLLMClient):
+        class _UnlockingMockLLM(MockLLMClient):
+            _releases_server_lock = True
+
+            def __init__(self, target):
+                self._target = target
+
+            def complete(self, *args, **kwargs):
+                with lock.release_for_io():
+                    return self._target.complete(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._target, name)
+
+        return _UnlockingMockLLM(llm)
+
+    class _UnlockingLLM:
+        _releases_server_lock = True
+
+        def __init__(self, target):
+            self._target = target
+
+        def complete(self, *args, **kwargs):
+            with lock.release_for_io():
+                return self._target.complete(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._target, name)
+
+    return _UnlockingLLM(llm)
+
+
 def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_engine=None, unified_engine=None):
     from agentmem_core.adapters.http import build_unified_router
     from agentmem_core.compat.v1_shim import UnifiedV1Shim, UnifiedVFSShim, attach_v1_deprecation_middleware
@@ -218,11 +299,12 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     from agentmem_core.env import getenv_compat
 
     key = getenv_compat("API_KEY") if api_key is None else api_key
-    lock = RLock()
+    lock = ReleasableRLock()
 
     def _get_unified(app) -> UnifiedMemoryEngine:
         if app.state.unified is None:
             app.state.unified = UnifiedMemoryEngine(db_url=db_url)
+            app.state.unified.llm = _wrap_llm_for_lock(app.state.unified.llm, lock)
             app.state.unified_owned = True
         return app.state.unified
 
@@ -249,10 +331,11 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
 
     @asynccontextmanager
     async def lifespan(app):
+        saved_llms: list[tuple[object, object]] = []
         if unified_engine is not None:
             app.state.unified = unified_engine
             app.state.unified_owned = False
-            app.state.engine = engine or unified_engine._engine
+            app.state.engine = engine or CognitiveMemoryEngine.from_unified(unified_engine)
             app.state.engine_owned = False
         elif engine is not None:
             app.state.engine = engine
@@ -263,8 +346,15 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             # Default: single unified core shared across /v2/memory/*, /v1/* shim, and /v2/vfs/* shim
             app.state.unified = UnifiedMemoryEngine(db_url=db_url)
             app.state.unified_owned = True
-            app.state.engine = app.state.unified._engine
+            app.state.engine = CognitiveMemoryEngine.from_unified(app.state.unified)
             app.state.engine_owned = False
+        for target_obj in (app.state.unified, app.state.engine):
+            if target_obj is not None and hasattr(target_obj, "llm"):
+                orig = target_obj.llm
+                wrapped = _wrap_llm_for_lock(orig, lock)
+                if wrapped is not orig:
+                    saved_llms.append((target_obj, orig))
+                    target_obj.llm = wrapped
         app.state.vfs = vfs_engine
         app.state.vfs_owned = False
         app.state.v1_shim = None
@@ -272,6 +362,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
         try:
             yield
         finally:
+            for target_obj, orig in saved_llms:
+                target_obj.llm = orig
             if app.state.unified is not None and app.state.unified_owned:
                 app.state.unified.close()
             elif app.state.engine_owned:

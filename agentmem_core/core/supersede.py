@@ -41,7 +41,9 @@ _SLOT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("weight_lost", re.compile(rf"\blost\s+({_NUM_EXPR})\s*(pounds?|lbs?|kg|kilograms?|斤|公斤)\b", re.I)),
     ("coffee_limit", re.compile(rf"\b(?:limit(?:ed)?\s+(?:myself\s+)?to|cut\s+(?:back|down)\s+to|increased\s+(?:my\s+)?limit\s+to|up\s+to)\s+({_NUM_EXPR})\s+cups?\s+of\s+coffee\b", re.I)),
     ("favorite", re.compile(r"\bmy\s+(?:new\s+|current\s+)?favorite\s+([a-z]{3,20})\s+is\s+([A-Za-z0-9\s'&-]{2,40}?)(?=[.,;!?\n]|$)", re.I)),
+    ("budget_scoped", re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12})的预算(?:改为|调整为|是|为)\s*\$?\s*(\d[\d,.]*)")),
     ("budget", re.compile(r"(?:预算(?:改为|调整为|是|为)|budget\s+(?:is|now|updated\s+to|changed\s+to))\s*\$?\s*(\d[\d,.]*)", re.I)),
+    ("schedule_zh", re.compile(r"(?:每周([一二三四五六日天][^，。！？,!?]{0,8}?)(?:开|进行)([\u4e00-\u9fa5]{2,6})|([\u4e00-\u9fa5]{2,6})(?:改到|改成|改为|调整到|改在)([周每][一二三四五六日天][^，。！？,!?]{0,8}))")),
     ("schedule", re.compile(r"\b(?:moved|rescheduled|changed)\s+(?:the\s+|my\s+)?([a-z\s]{3,24}?)\s+to\s+([A-Za-z0-9:\s,]{2,28}?)(?=[.,;!?\n]|$)", re.I)),
     ("role_title", re.compile(r"\b(?:promoted\s+to|now\s+(?:a|an|the)\s+|became\s+(?:a|an|the)\s+)([A-Za-z][A-Za-z0-9\s/-]{2,36}?)(?=[.,;!?\n]|$|\s+(?:at|in|on|last|this|since))", re.I)),
     ("role_title", re.compile(r"(?:晋升为|升职为|现在职位是|岗位改成)([\u4e00-\u9fa5A-Za-z0-9\s/-]{2,24})")),
@@ -148,6 +150,17 @@ def extract_state_slot(text: str, speaker: str | None = None) -> ExtractedSlot |
             cat = m.group(1).strip().casefold()
             val = m.group(2).strip().casefold()
             return ExtractedSlot(f"{subj}:favorite:{cat}", val)
+        if kind == "budget_scoped":
+            topic = m.group(1).strip().casefold()
+            val = m.group(2).strip().casefold()
+            return ExtractedSlot(f"{subj}:budget:{topic}", val, numeric_value=_parse_num(val))
+        if kind == "schedule_zh":
+            if m.group(1) and m.group(2):
+                val, item = f"周{m.group(1).strip()}", m.group(2).strip()
+            else:
+                item, val = m.group(3).strip(), m.group(4).strip()
+            item = re.sub(r"^(?:本周|这周|下周|本次|这次|团队|公司|部门)+", "", item) or item
+            return ExtractedSlot(f"{subj}:schedule:{item}", val)
         if kind == "schedule":
             item = "_".join(sorted(stem_terms(m.group(1)))[:2]) or "event"
             val = m.group(2).strip().casefold()

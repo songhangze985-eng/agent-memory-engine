@@ -1,7 +1,7 @@
 """Candidate generation and weighted RRF shared by recall modes."""
 from agentmem_core.chrono import temporal_query
 from agentmem_core.identifiers import compares_versions, extract_identifiers
-from agentmem_core.storage.sqlite import key_type
+from agentmem_core.storage.base import key_type
 from agentmem_core.linguistics import stem_features
 from agentmem_core.retrieval.activation import bridge_feedback, discovered_windows, external_entities, spreading_activation
 from agentmem_core.retrieval.coverage import facet_search_query, supported_facet
