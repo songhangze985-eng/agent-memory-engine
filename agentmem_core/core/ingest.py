@@ -10,6 +10,7 @@ from agentmem_core.core.episodes import EpisodeLog, build_turn_index_text
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.scopes import normalize_override_key, normalize_scope_key
 from agentmem_core.core.supersede import SlotSupersedeTracker, extract_state_slot, resolve_relative_occurrence
+from agentmem_core.redact import redact_secrets as _redact_secrets
 from agentmem_core.foresight import interval
 from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.lifecycle import (
@@ -113,6 +114,7 @@ def ingest_conversational_turn(
     expires_at: float | str | None = None,
     valid_from: float | str | None = None,
     metadata: dict | None = None,
+    redact_secrets: bool | None = None,
 ) -> dict:
     """Raw-First conversational ingest track: 0 LLM, <1ms, zero rewriting, O(1) exact dedup."""
     mention = parse_session_clock(mention_time)
@@ -121,6 +123,10 @@ def ingest_conversational_turn(
     eff_event = float(event_time) if event_time is not None else now
     eff_speaker = speaker or role
     raw_text = text or ""
+    do_redact = bool(getattr(engine, "redact_secrets", True)) if redact_secrets is None else bool(redact_secrets)
+    redacted_kinds: list[str] = []
+    if do_redact and raw_text:
+        raw_text, redacted_kinds = _redact_secrets(raw_text)
     clean = strip_step_tags(raw_text).strip()
     chash = content_hash(clean) if clean else ""
     eff_scope = normalize_scope_key(scope_key or (f"user:{user_id}" if user_id else "global"))
@@ -187,7 +193,10 @@ def ingest_conversational_turn(
     constraint_flag = 1 if (role == "user" and clean and is_constraint(clean)) else 0
     pref_obj = explicit_preference(clean, eff_speaker) if (role == "user" and clean) else None
     pref_json = json.dumps(pref_obj, ensure_ascii=False) if pref_obj is not None else None
-    meta_json = json.dumps(metadata, ensure_ascii=False) if metadata else "{}"
+    meta_payload = dict(metadata) if metadata else {}
+    if redacted_kinds:
+        meta_payload["secrets_redacted"] = redacted_kinds
+    meta_json = json.dumps(meta_payload, ensure_ascii=False) if meta_payload else "{}"
 
     slot_key, slot_val = (None, None)
     if supersede is not None and role == "user" and clean:
@@ -284,6 +293,7 @@ def ingest_conversational_turn(
         "superseded_fact_ids": superseded_ids,
         "track": "conversational",
         "raw_first": True,
+        **({"secrets_redacted": redacted_kinds} if redacted_kinds else {}),
     }
 
 
@@ -316,8 +326,17 @@ def ingest_procedural_rule(
     expected_version: int | None = None,
     batch_id: str | None = None,
     timestamp: float | None = None,
+    redact_secrets: bool | None = None,
 ) -> dict:
     """Procedural rule track: 3-question salience gate + state machine + optimistic lock -> unified kind='rule'."""
+    do_redact = bool(getattr(engine, "redact_secrets", True)) if redact_secrets is None else bool(redact_secrets)
+    if do_redact:
+        title = _redact_secrets(title)[0]
+        trigger_condition = _redact_secrets(trigger_condition)[0]
+        action = _redact_secrets(action)[0]
+        verification_result = _redact_secrets(verification_result)[0]
+        notes = _redact_secrets(notes)[0]
+        index_summary = _redact_secrets(index_summary)[0]
     accepted, reason = evaluate_salience_gate(
         visible_in_context=visible_in_context,
         reusable_pattern=reusable_pattern,

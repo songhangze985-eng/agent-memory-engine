@@ -207,10 +207,12 @@ class UnifiedMemoryEngine:
         config: RecallConfig | None = None,
         profile: str | Path | MemoryProfile | None = None,
         calculator=None,
+        redact_secrets: bool = True,
         **engine_kwargs,
     ):
         self.default_profile = load_profile(profile)
         self.config = config or self.default_profile.recall
+        self.redact_secrets = bool(redact_secrets)
         self.calculator = calculator if calculator is not None else (
             deterministic_calculate if self.config.enable_deterministic_calc else None
         )
@@ -297,6 +299,138 @@ class UnifiedMemoryEngine:
     def episode_indexed_turn_ids(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> list[int]:
         return self.episodes.indexed_turn_ids(user_id=user_id, agent_id=agent_id, session_id=session_id)
 
+    # ---- Cross-Agent Sharing & First-Time Consent Protocol ----
+
+    @staticmethod
+    def _sharing_scope_tag(repo_id: str | None) -> str:
+        clean = str(repo_id or "").strip()
+        return f"repo:{clean}" if clean else "workspace"
+
+    def set_agent_sharing(
+        self,
+        mode: Literal["share", "isolate"],
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        repo_id: str | None = None,
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist cross-agent memory sharing decision ('share' or 'isolate') in ``runtime_state``."""
+        norm_mode = str(mode or "").strip().casefold()
+        if norm_mode not in {"share", "isolate"}:
+            raise ValueError(f"sharing mode must be 'share' or 'isolate', got {mode!r}")
+        now = self._now() if timestamp is None else float(timestamp)
+        scope_tag = self._sharing_scope_tag(repo_id)
+        self.store.set_runtime_state(
+            "agent_sharing",
+            scope_tag,
+            {"mode": norm_mode, "agent_id": agent_id, "repo_id": repo_id or ""},
+            user_id=user_id,
+            agent_id=agent_id,
+            scope_key=scope_tag,
+            now=now,
+        )
+        return self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
+
+    def check_cross_agent_sharing(
+        self,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        repo_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect whether ``agent_id`` should prompt before sharing memories created by other agents."""
+        scope_tag = self._sharing_scope_tag(repo_id)
+        own = self.store.get_runtime_state(
+            "agent_sharing",
+            scope_tag,
+            user_id=user_id,
+            agent_id=agent_id,
+            scope_key=scope_tag,
+        )
+        if own is None and scope_tag != "workspace":
+            own = self.store.get_runtime_state(
+                "agent_sharing",
+                "workspace",
+                user_id=user_id,
+                agent_id=agent_id,
+                scope_key="workspace",
+            )
+
+        all_agents = self.store.distinct_agents_for_user(user_id)
+        policies = self.store.list_runtime_state("agent_sharing", user_id=user_id)
+        isolated_agents: set[str] = set()
+        shared_agents: set[str] = set()
+        for row in policies:
+            if row["scope_key"] not in {scope_tag, "workspace"}:
+                continue
+            m = str((row.get("payload") or {}).get("mode") or "")
+            if m == "isolate":
+                isolated_agents.add(str(row["agent_id"]))
+            elif m == "share":
+                shared_agents.add(str(row["agent_id"]))
+
+        shareable_others = sorted(a for a in all_agents if a != agent_id and a not in isolated_agents)
+
+        if own is not None:
+            mode = str(own.get("mode") or "isolate")
+            if mode == "share":
+                visible = sorted({agent_id, *shareable_others, *(a for a in shared_agents if a not in isolated_agents)})
+                return {
+                    "mode": "share",
+                    "needs_confirmation": False,
+                    "current_agent": agent_id,
+                    "existing_agents": shareable_others,
+                    "visible_agents": visible,
+                    "repo_scope": scope_tag,
+                }
+            return {
+                "mode": "isolate",
+                "needs_confirmation": False,
+                "current_agent": agent_id,
+                "existing_agents": shareable_others,
+                "visible_agents": [agent_id],
+                "repo_scope": scope_tag,
+            }
+
+        if shareable_others:
+            others_str = ", ".join(shareable_others)
+            return {
+                "mode": "prompt_required",
+                "needs_confirmation": True,
+                "current_agent": agent_id,
+                "existing_agents": shareable_others,
+                "visible_agents": [agent_id],
+                "repo_scope": scope_tag,
+                "prompt": (
+                    f"检测到当前记忆库已有来自 [{others_str}] 的记忆。"
+                    f"是否允许 {agent_id} 共享这些其他 agent 处获得的记忆？"
+                    f"（请确认 mode='share' 共享，或 mode='isolate' 按 agent_id 分离）"
+                ),
+            }
+        return {
+            "mode": "single_agent",
+            "needs_confirmation": False,
+            "current_agent": agent_id,
+            "existing_agents": [],
+            "visible_agents": [agent_id],
+            "repo_scope": scope_tag,
+        }
+
+    def resolve_read_agent_ids(
+        self,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        repo_id: str | None = None,
+    ) -> str | tuple[str, ...]:
+        """Resolve authorized read ``agent_id`` set honoring cross-agent sharing policy."""
+        info = self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
+        visible = info.get("visible_agents") or [agent_id]
+        if len(visible) == 1:
+            return visible[0]
+        return tuple(visible)
+
     # ---- Dual Ingest Tracks ----
 
     def ingest_turn(
@@ -323,8 +457,10 @@ class UnifiedMemoryEngine:
         anchors: list[CodeAnchor | dict[str, Any] | str] | tuple[CodeAnchor | dict[str, Any] | str, ...] = (),
         repo_root: str | Path | None = None,
         metadata: dict | None = None,
+        redact_secrets: bool | None = None,
     ) -> dict:
         """Conversational ingest track (NO salience gate — maximizes conversational recall)."""
+        sharing = self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         spec = self._resolve_profile(profile)
         eff_scope = resolve_write_scope(
             explicit_scope_key=scope_key,
@@ -355,6 +491,7 @@ class UnifiedMemoryEngine:
             expires_at=expires_at,
             valid_from=valid_from,
             metadata=metadata,
+            redact_secrets=redact_secrets,
         )
         attached_anchors: list[dict] = []
         if anchors and not res.get("deduplicated"):
@@ -374,6 +511,8 @@ class UnifiedMemoryEngine:
                     )
         if attached_anchors:
             res = {**res, "anchors": attached_anchors}
+        if sharing.get("needs_confirmation"):
+            res = {**res, "cross_agent_sharing": sharing}
         return res
 
     def retain(self, text: str, **kwargs) -> dict:
@@ -412,8 +551,10 @@ class UnifiedMemoryEngine:
         expected_version: int | None = None,
         batch_id: str | None = None,
         timestamp: float | None = None,
+        redact_secrets: bool | None = None,
     ) -> dict:
         """Procedural rule track (3-question salience gate + state machine + optimistic lock -> unified kind='rule')."""
+        sharing = self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         spec = self._resolve_profile(profile)
         eff_scope = resolve_write_scope(
             explicit_scope_key=scope_key,
@@ -451,6 +592,7 @@ class UnifiedMemoryEngine:
             expected_version=expected_version,
             batch_id=batch_id,
             timestamp=timestamp,
+            redact_secrets=redact_secrets,
         )
         if anchors and res.get("accepted") and res.get("fact_id"):
             attached = self.anchors.attach(
@@ -465,6 +607,8 @@ class UnifiedMemoryEngine:
             res = {**res, "anchors": attached}
         else:
             res.setdefault("anchors", [])
+        if sharing.get("needs_confirmation"):
+            res = {**res, "cross_agent_sharing": sharing}
         return res
 
     write_rule = ingest_rule
@@ -479,17 +623,19 @@ class UnifiedMemoryEngine:
         file_contents: dict[str, str] | None = None,
         user_id: str = "default",
         agent_id: str = "default",
+        repo_id: str | None = None,
         scope_chain: ScopeChain | list[str] | tuple[str, ...] | str | None = None,
         fact_id: str | None = None,
         timestamp: float | None = None,
     ) -> dict:
         """C1: Verify code anchors against workspace or changed files and mark drifted facts ``stale``."""
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return self.anchors.verify_anchors(
             repo_root=repo_root,
             changed_files=changed_files,
             file_contents=file_contents,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             scope_chain=ScopeChain.coerce(scope_chain),
             fact_id=fact_id,
             timestamp=timestamp,
@@ -540,13 +686,15 @@ class UnifiedMemoryEngine:
         min_overlap_ratio: float = 0.25,
     ) -> dict:
         """C3 & G4: Zero-LLM millisecond ambient retrieval & context assembly."""
-        return self.ambient_planner.plan_and_assemble(
+        sharing = self.check_cross_agent_sharing(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
+        res = self.ambient_planner.plan_and_assemble(
             query,
             active_files=active_files,
             active_symbols=active_symbols,
             error_text=error_text,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             session_id=session_id,
             scope_chain=scope_chain,
             repo_id=repo_id,
@@ -556,6 +704,9 @@ class UnifiedMemoryEngine:
             top_k=top_k,
             min_overlap_ratio=min_overlap_ratio,
         )
+        if sharing.get("needs_confirmation"):
+            res = {**res, "cross_agent_sharing": sharing}
+        return res
 
     # ---- Derived VFS View Shortcuts ----
 
@@ -565,13 +716,15 @@ class UnifiedMemoryEngine:
         *,
         user_id: str = "default",
         agent_id: str = "default",
+        repo_id: str | None = None,
         scope_key: str | None = None,
         scope_chain: ScopeChain | list[str] | tuple[str, ...] | None = None,
     ) -> dict | None:
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return self.vfs.read_note(
             path,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             scope_key=scope_key,
             scope_chain=ScopeChain.coerce(scope_chain),
         )
@@ -582,13 +735,15 @@ class UnifiedMemoryEngine:
         *,
         user_id: str = "default",
         agent_id: str = "default",
+        repo_id: str | None = None,
         scope_chain: ScopeChain | list[str] | tuple[str, ...] | None = None,
         include_stale: bool = True,
     ) -> str:
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return self.vfs.tree_outline(
             dir_path,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             scope_chain=ScopeChain.coerce(scope_chain),
             include_stale=include_stale,
         )
@@ -644,6 +799,7 @@ class UnifiedMemoryEngine:
             repo_id=repo_id,
             project_id=project_id,
         )
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return unified_recall(
             self._engine,
             self.episodes,
@@ -651,7 +807,7 @@ class UnifiedMemoryEngine:
             query,
             supersede=self.supersede,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             session_id=session_id,
             scope_chain=eff_chain,
             reference_time=reference_time,
@@ -718,6 +874,7 @@ class UnifiedMemoryEngine:
             config=cfg,
             _trace=_trace,
         )
+        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return unified_assemble(
             self.store,
             self.ledger,
@@ -727,7 +884,7 @@ class UnifiedMemoryEngine:
             supersede=self.supersede,
             query=query,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=read_agents,
             session_id=session_id,
             scope_chain=eff_chain,
             token_budget=eff_budget,
@@ -893,7 +1050,50 @@ class UnifiedMemoryEngine:
     def rebuild_from_episodes(self, *, user_id: str = "default", agent_id: str = "default", session_id: str | None = None) -> dict:
         return rebuild_from_episodes(self, user_id=user_id, agent_id=agent_id, session_id=session_id)
 
-    def forget(self, target=None, *, query: str | None = None, hard: bool = False, user_id: str = "default", agent_id: str = "default") -> bool:
+    def _delete_rule_indexes(self, rule_id: str) -> None:
+        self.store.delete_fts(rule_id)
+        self.store.delete_vector(rule_id)
+        self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (rule_id,))
+        self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (rule_id,))
+
+    def _cascade_delete_derived_rules(self, turn_id: int, *, user_id: str, agent_id: str, hard: bool) -> int:
+        """Cascade turn deletion to any derived beliefs/rules owned by the same tenant."""
+        derived_map = self.store.facts_for_turn_ids(
+            [turn_id],
+            user_id=user_id,
+            agent_id=agent_id,
+            include_superseded=True,
+        )
+        affected = 0
+        for rid in derived_map.get(turn_id, ()):
+            if hard:
+                cur = self.store.conn.execute(
+                    "DELETE FROM memory_rules WHERE id=? AND user_id=? AND agent_id=?",
+                    (rid, user_id, agent_id),
+                )
+            else:
+                cur = self.store.conn.execute(
+                    """UPDATE memory_rules
+                       SET status='deleted', vfs_path=NULL, parent_path=NULL,
+                           staleness_status='stale', stale_reason='source_turn_forgotten', is_stale=1
+                       WHERE id=? AND user_id=? AND agent_id=? AND status!='deleted'""",
+                    (rid, user_id, agent_id),
+                )
+            if cur.rowcount > 0:
+                self._delete_rule_indexes(rid)
+                affected += 1
+        return affected
+
+    def forget(
+        self,
+        target=None,
+        *,
+        query: str | None = None,
+        hard: bool = False,
+        user_id: str = "default",
+        agent_id: str = "default",
+        limit: int = 200,
+    ) -> bool:
         removed = False
         with self.store.transaction():
             if isinstance(target, str) and target.startswith("turn:") and target.split(":", 1)[1].isdigit():
@@ -908,11 +1108,13 @@ class UnifiedMemoryEngine:
                         "UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=? AND status!='deleted'",
                         (tid, user_id, agent_id),
                     )
-                self.store.delete_fts(target)
-                self.store.delete_vector(target)
-                self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
-                self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (target,))
-                removed = cur.rowcount > 0
+                if cur.rowcount > 0:
+                    self.store.delete_fts(target)
+                    self.store.delete_vector(target)
+                    self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
+                    self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (target,))
+                    self._cascade_delete_derived_rules(tid, user_id=user_id, agent_id=agent_id, hard=hard)
+                    removed = True
             elif isinstance(target, str) and target:
                 if hard:
                     cur = self.store.conn.execute(
@@ -924,37 +1126,49 @@ class UnifiedMemoryEngine:
                         "UPDATE memory_rules SET status='deleted', vfs_path=NULL, parent_path=NULL WHERE id=? AND user_id=? AND agent_id=? AND status!='deleted'",
                         (target, user_id, agent_id),
                     )
-                self.store.delete_fts(target)
-                self.store.delete_vector(target)
-                self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (target,))
-                self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (target,))
-                removed = cur.rowcount > 0
+                if cur.rowcount > 0:
+                    self._delete_rule_indexes(target)
+                    removed = True
 
             if query:
-                turn_hits = self.episodes.search_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
+                eff_lim = max(1, int(limit))
+                turn_hits = self.episodes.search_fts(query, user_id=user_id, agent_id=agent_id, top_n=eff_lim)
                 for h in turn_hits:
                     tid = int(h["turn_id"])
                     doc_id = f"turn:{tid}"
                     if hard:
-                        self.store.conn.execute("DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
+                        cur = self.store.conn.execute(
+                            "DELETE FROM raw_turns WHERE turn_id=? AND user_id=? AND agent_id=?",
+                            (tid, user_id, agent_id),
+                        )
                     else:
-                        self.store.conn.execute("UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=?", (tid, user_id, agent_id))
-                    self.store.delete_fts(doc_id)
-                    self.store.delete_vector(doc_id)
-                    self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (doc_id,))
-                    removed = True
-                rule_hits = self.store.search_rules_fts(query, user_id=user_id, agent_id=agent_id, top_n=10)
+                        cur = self.store.conn.execute(
+                            "UPDATE raw_turns SET status='deleted' WHERE turn_id=? AND user_id=? AND agent_id=? AND status!='deleted'",
+                            (tid, user_id, agent_id),
+                        )
+                    if cur.rowcount > 0:
+                        self.store.delete_fts(doc_id)
+                        self.store.delete_vector(doc_id)
+                        self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (doc_id,))
+                        self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (doc_id,))
+                        self._cascade_delete_derived_rules(tid, user_id=user_id, agent_id=agent_id, hard=hard)
+                        removed = True
+                rule_hits = self.store.search_rules_fts(query, user_id=user_id, agent_id=agent_id, top_n=eff_lim)
                 for r in rule_hits:
                     rid = r["id"]
                     if hard:
-                        self.store.conn.execute("DELETE FROM memory_rules WHERE id=? AND user_id=? AND agent_id=?", (rid, user_id, agent_id))
+                        cur = self.store.conn.execute(
+                            "DELETE FROM memory_rules WHERE id=? AND user_id=? AND agent_id=?",
+                            (rid, user_id, agent_id),
+                        )
                     else:
-                        self.store.conn.execute("UPDATE memory_rules SET status='deleted', vfs_path=NULL, parent_path=NULL WHERE id=? AND user_id=? AND agent_id=?", (rid, user_id, agent_id))
-                    self.store.delete_fts(rid)
-                    self.store.delete_vector(rid)
-                    self.store.conn.execute("DELETE FROM exact_identifiers WHERE memory_id=?", (rid,))
-                    self.store.conn.execute("DELETE FROM fact_code_anchors WHERE fact_id=?", (rid,))
-                    removed = True
+                        cur = self.store.conn.execute(
+                            "UPDATE memory_rules SET status='deleted', vfs_path=NULL, parent_path=NULL WHERE id=? AND user_id=? AND agent_id=? AND status!='deleted'",
+                            (rid, user_id, agent_id),
+                        )
+                    if cur.rowcount > 0:
+                        self._delete_rule_indexes(rid)
+                        removed = True
         if removed:
             self.episodes.invalidate_vector_cache()
         return removed

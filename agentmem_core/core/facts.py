@@ -6,6 +6,7 @@ import time
 import uuid
 
 from agentmem_core.core.scopes import ScopeChain, normalize_override_key, normalize_scope_key
+from agentmem_core.storage.raw_first import _agent_sql
 from agentmem_core.vfs.models import (
     OptimisticLockError,
     make_index_summary,
@@ -257,26 +258,27 @@ class UnifiedFactLedger:
         vfs_path: str,
         *,
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         scope_key: str | None = None,
         scope_chain: ScopeChain | None = None,
     ) -> dict | None:
         _, norm = normalize_node_path(vfs_path)
+        a_clause, a_args = _agent_sql(agent_id)
         if scope_key is not None:
             norm_scope = normalize_scope_key(scope_key)
             row = self.store.conn.execute(
-                """SELECT * FROM memory_rules
-                   WHERE user_id=? AND agent_id=? AND vfs_path=? AND scope_key=? AND status='active'
-                   ORDER BY updated_at DESC LIMIT 1""",
-                (user_id, agent_id, norm, norm_scope),
+                f"""SELECT * FROM memory_rules
+                    WHERE user_id=? AND {a_clause} AND vfs_path=? AND scope_key=? AND status='active'
+                    ORDER BY updated_at DESC LIMIT 1""",
+                (user_id, *a_args, norm, norm_scope),
             ).fetchone()
             return self._decode_row(row) if row is not None else None
 
         rows = self.store.conn.execute(
-            """SELECT * FROM memory_rules
-               WHERE user_id=? AND agent_id=? AND vfs_path=? AND status='active'
-               ORDER BY updated_at DESC""",
-            (user_id, agent_id, norm),
+            f"""SELECT * FROM memory_rules
+                WHERE user_id=? AND {a_clause} AND vfs_path=? AND status='active'
+                ORDER BY updated_at DESC""",
+            (user_id, *a_args, norm),
         ).fetchall()
         if not rows:
             return None
@@ -293,7 +295,7 @@ class UnifiedFactLedger:
         self,
         *,
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         path_prefix: str = "/",
         kinds: tuple[str, ...] | None = None,
         scope_chain: ScopeChain | None = None,
@@ -302,8 +304,9 @@ class UnifiedFactLedger:
         or_always_active: bool = False,
     ) -> list[dict]:
         norm_dir = normalize_dir_path(path_prefix)
-        clauses = ["user_id=?", "agent_id=?", "status='active'", "vfs_path IS NOT NULL"]
-        params: list = [user_id, agent_id]
+        a_clause, a_args = _agent_sql(agent_id)
+        clauses = ["user_id=?", a_clause, "status='active'", "vfs_path IS NOT NULL"]
+        params: list = [user_id, *a_args]
         if exact_paths is not None or or_always_active:
             sub: list[str] = []
             if exact_paths:

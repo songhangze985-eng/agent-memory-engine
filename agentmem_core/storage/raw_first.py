@@ -1,12 +1,13 @@
-"""Consolidated 6-table Raw-First storage engine (SQLite + LanceDB + PostgreSQL).
+"""Consolidated 6+1 table Raw-First storage engine (SQLite + LanceDB + PostgreSQL).
 
-Schema (EXACTLY 6 core tables):
+Schema (6 core memory tables + 1 lightweight system runtime table):
   1. raw_turns         — verbatim conversational log + lightweight slot supersede & metadata
   2. memory_rules      — high-signal procedural rules, distilled beliefs/observations & inline rollback snapshots
   3. memory_fts        — single unified FTS5 lexical index covering both raw_turns and memory_rules
   4. memory_vectors    — single unified vector index covering both raw_turns and memory_rules
   5. exact_identifiers — deterministic exact code symbols, 8-type versions & entity keys
   6. fact_code_anchors — C1 fact-to-code anchors for drift/staleness detection
+  7. runtime_state     — lightweight system table (C2 signal queues, G4 write-limiter, cross-agent sharing, TaskWorkspace, schema metadata)
 """
 from __future__ import annotations
 
@@ -184,13 +185,50 @@ CREATE TABLE IF NOT EXISTS fact_code_anchors (
 CREATE INDEX IF NOT EXISTS idx_fca_fact ON fact_code_anchors(fact_id);
 CREATE INDEX IF NOT EXISTS idx_fca_file ON fact_code_anchors(user_id, agent_id, file_path);
 CREATE INDEX IF NOT EXISTS idx_fca_symbol ON fact_code_anchors(user_id, agent_id, symbol_name);
+
+CREATE TABLE IF NOT EXISTS runtime_state (
+    namespace TEXT NOT NULL,
+    state_key TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT 'default',
+    agent_id TEXT NOT NULL DEFAULT 'default',
+    scope_key TEXT NOT NULL DEFAULT 'global',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    expires_at REAL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (namespace, state_key, user_id, agent_id, scope_key)
+);
+CREATE INDEX IF NOT EXISTS idx_rs_ns_scope ON runtime_state(namespace, user_id, agent_id, scope_key);
+CREATE INDEX IF NOT EXISTS idx_rs_exp ON runtime_state(expires_at);
 """.replace("__FTS_TOKENIZER__", FTS_TOKENIZER)
 
+SCHEMA_VERSION = 2
 
-def _scope_sql(user_id: str, agent_id: str, session_id: str | None, prefix: str = "") -> tuple[str, tuple]:
+
+def _normalize_agent_ids(agent_id: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    if isinstance(agent_id, (tuple, list, set)):
+        vals = tuple(dict.fromkeys(str(a) for a in agent_id if str(a)))
+        return vals or ("default",)
+    return (str(agent_id or "default"),)
+
+
+def _agent_sql(agent_id: str | tuple[str, ...] | list[str], prefix: str = "") -> tuple[str, tuple[str, ...]]:
+    aids = _normalize_agent_ids(agent_id)
+    if len(aids) == 1:
+        return f"{prefix}agent_id=?", aids
+    ph = ",".join("?" for _ in aids)
+    return f"{prefix}agent_id IN ({ph})", aids
+
+
+def _scope_sql(
+    user_id: str,
+    agent_id: str | tuple[str, ...] | list[str],
+    session_id: str | None,
+    prefix: str = "",
+) -> tuple[str, tuple]:
+    a_clause, a_args = _agent_sql(agent_id, prefix)
     if session_id is not None:
-        return f"{prefix}user_id=? AND {prefix}agent_id=? AND {prefix}session_id=?", (user_id, agent_id, session_id)
-    return f"{prefix}user_id=? AND {prefix}agent_id=?", (user_id, agent_id)
+        return f"{prefix}user_id=? AND {a_clause} AND {prefix}session_id=?", (user_id, *a_args, session_id)
+    return f"{prefix}user_id=? AND {a_clause}", (user_id, *a_args)
 
 
 def _decode_json_list(val: Any) -> list:
@@ -235,7 +273,7 @@ def _hydrate_rule(row: sqlite3.Row | dict) -> dict[str, Any]:
 
 
 class RawFirstStore:
-    """Consolidated 6-table Raw-First SQLite (+ optional LanceDB vector sidecar) store."""
+    """Consolidated 6+1 table Raw-First SQLite (+ optional LanceDB vector sidecar) store."""
 
     CORE_TABLES = frozenset({
         "raw_turns",
@@ -245,6 +283,8 @@ class RawFirstStore:
         "exact_identifiers",
         "fact_code_anchors",
     })
+    RUNTIME_TABLES = frozenset({"runtime_state"})
+    ALL_TABLES = CORE_TABLES | RUNTIME_TABLES
 
     def __init__(self, path: str | Path = ":memory:", *, embedder=None, lance_dir: str | Path | None = None):
         self.path = str(path)
@@ -258,7 +298,7 @@ class RawFirstStore:
         self._vec_mem: dict[tuple[str, str, str, str], dict[str, tuple[str, str, float | None, np.ndarray]]] = {}
         self._vec_loaded: set[tuple[str, str, str, str]] = set()
         self._mat_cache: dict[
-            tuple[str, str, str, str | None, str],
+            tuple[str, tuple[str, ...], str, str | None, str],
             tuple[int, list[str], dict[str, str], dict[str, float | None], np.ndarray],
         ] = {}
 
@@ -269,10 +309,31 @@ class RawFirstStore:
                 "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; "
                 "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;" + _SQLITE_SCHEMA
             )
+            cur_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            if cur_ver < SCHEMA_VERSION:
+                self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.conn.commit()
+            self._last_data_version = self._read_data_version()
         except BaseException:
             self.conn.close()
             raise
+
+    def _read_data_version(self) -> int:
+        row = self.conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row else 0
+
+    def _sync_external_changes(self) -> bool:
+        """Detect writes from other OS processes via SQLite ``PRAGMA data_version`` and invalidate stale RAM caches."""
+        cur = self._read_data_version()
+        if cur != self._last_data_version:
+            self._last_data_version = cur
+            self.invalidate_vector_cache()
+            return True
+        return False
+
+    def schema_version(self) -> int:
+        row = self.conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row else 0
 
     # ---- Transaction & lifecycle helpers ----
 
@@ -318,14 +379,169 @@ class RawFirstStore:
 
     def health_check(self) -> dict[str, Any]:
         ok = self.conn.execute("SELECT 1").fetchone()[0] == 1
+        tables = self.table_names()
         return {
             "ok": ok,
             "backend": "sqlite+lancedb" if self.lance_dir is not None else "sqlite",
-            "schema": "raw-first-6-tables",
-            "tables": self.table_names(),
+            "schema": "raw-first-6+1-tables",
+            "schema_version": self.schema_version(),
+            "core_tables": sorted(self.CORE_TABLES),
+            "runtime_tables": sorted(self.RUNTIME_TABLES),
+            "tables": tables,
             "vector": "lancedb" if self.lance_dir is not None else "numpy",
             "journal_mode": self.conn.execute("PRAGMA journal_mode").fetchone()[0],
         }
+
+    # ---- Table 7: runtime_state (lightweight system runtime state) ----
+
+    def get_runtime_state(
+        self,
+        namespace: str,
+        state_key: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        scope_key: str = "global",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        eff_now = time.time() if now is None else float(now)
+        row = self.conn.execute(
+            """SELECT payload_json, expires_at, updated_at
+               FROM runtime_state
+               WHERE namespace=? AND state_key=? AND user_id=? AND agent_id=? AND scope_key=?""",
+            (namespace, state_key, user_id, agent_id, scope_key),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["expires_at"] is not None and float(row["expires_at"]) <= eff_now:
+            return None
+        try:
+            data = json.loads(row["payload_json"] or "{}")
+            return data if isinstance(data, dict) else {"value": data}
+        except Exception:
+            return None
+
+    def set_runtime_state(
+        self,
+        namespace: str,
+        state_key: str,
+        payload: dict[str, Any],
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        scope_key: str = "global",
+        expires_at: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        eff_now = time.time() if now is None else float(now)
+        raw = json.dumps(payload, ensure_ascii=False, default=str)
+        with self.transaction():
+            self.conn.execute(
+                """INSERT INTO runtime_state(
+                       namespace, state_key, user_id, agent_id, scope_key,
+                       payload_json, expires_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT (namespace, state_key, user_id, agent_id, scope_key) DO UPDATE SET
+                       payload_json=excluded.payload_json,
+                       expires_at=excluded.expires_at,
+                       updated_at=excluded.updated_at""",
+                (namespace, state_key, user_id, agent_id, scope_key, raw, expires_at, eff_now),
+            )
+
+    def delete_runtime_state(
+        self,
+        namespace: str,
+        state_key: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        scope_key: str = "global",
+    ) -> int:
+        with self.transaction():
+            cur = self.conn.execute(
+                """DELETE FROM runtime_state
+                   WHERE namespace=? AND state_key=? AND user_id=? AND agent_id=? AND scope_key=?""",
+                (namespace, state_key, user_id, agent_id, scope_key),
+            )
+            return int(cur.rowcount)
+
+    def list_runtime_state(
+        self,
+        namespace: str,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        scope_key: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        eff_now = time.time() if now is None else float(now)
+        clauses = ["namespace=?", "(expires_at IS NULL OR expires_at > ?)"]
+        params: list[Any] = [namespace, eff_now]
+        if user_id is not None:
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if agent_id is not None:
+            clauses.append("agent_id=?")
+            params.append(agent_id)
+        if scope_key is not None:
+            clauses.append("scope_key=?")
+            params.append(scope_key)
+        rows = self.conn.execute(
+            f"SELECT * FROM runtime_state WHERE {' AND '.join(clauses)} ORDER BY updated_at ASC",
+            tuple(params),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except Exception:
+                payload = {}
+            out.append({
+                "namespace": r["namespace"],
+                "state_key": r["state_key"],
+                "user_id": r["user_id"],
+                "agent_id": r["agent_id"],
+                "scope_key": r["scope_key"],
+                "payload": payload if isinstance(payload, dict) else {"value": payload},
+                "expires_at": r["expires_at"],
+                "updated_at": float(r["updated_at"]),
+            })
+        return out
+
+    def purge_expired_runtime_state(self, *, now: float | None = None) -> int:
+        eff_now = time.time() if now is None else float(now)
+        with self.transaction():
+            cur = self.conn.execute(
+                "DELETE FROM runtime_state WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (eff_now,),
+            )
+            return int(cur.rowcount)
+
+    def distinct_agents_for_user(self, user_id: str = "default", *, scope_key: str | None = None) -> list[str]:
+        """Return sorted distinct ``agent_id`` values that have active turns or rules for ``user_id``."""
+        agents: set[str] = set()
+        if scope_key:
+            r1 = self.conn.execute(
+                "SELECT DISTINCT agent_id FROM raw_turns WHERE user_id=? AND scope_key=? AND status!='deleted'",
+                (user_id, scope_key),
+            ).fetchall()
+            r2 = self.conn.execute(
+                "SELECT DISTINCT agent_id FROM memory_rules WHERE user_id=? AND scope_key=? AND status='active'",
+                (user_id, scope_key),
+            ).fetchall()
+        else:
+            r1 = self.conn.execute(
+                "SELECT DISTINCT agent_id FROM raw_turns WHERE user_id=? AND status!='deleted'",
+                (user_id,),
+            ).fetchall()
+            r2 = self.conn.execute(
+                "SELECT DISTINCT agent_id FROM memory_rules WHERE user_id=? AND status='active'",
+                (user_id,),
+            ).fetchall()
+        for row in (*r1, *r2):
+            if row["agent_id"]:
+                agents.add(str(row["agent_id"]))
+        return sorted(agents)
 
     # ---- Table 1: raw_turns ----
 
@@ -474,16 +690,17 @@ class RawFirstStore:
         if not base_rows or window <= 0:
             return [dict(r) for r in base_rows]
         by_tid = {int(r["turn_id"]): dict(r) for r in base_rows}
+        a_clause, a_args = _agent_sql(agent_id)
         for r in base_rows:
             tid = int(r["turn_id"])
             sid = r["session_id"]
             lo, hi = max(1, tid - int(window)), tid + int(window)
             neighbors = self.conn.execute(
-                """SELECT * FROM raw_turns
-                   WHERE user_id=? AND agent_id=? AND session_id=? AND status!='deleted'
-                     AND turn_id BETWEEN ? AND ?
-                   ORDER BY turn_id""",
-                (user_id, agent_id, sid, lo, hi),
+                f"""SELECT * FROM raw_turns
+                    WHERE user_id=? AND {a_clause} AND session_id=? AND status!='deleted'
+                      AND turn_id BETWEEN ? AND ?
+                    ORDER BY turn_id""",
+                (user_id, *a_args, sid, lo, hi),
             ).fetchall()
             for nb in neighbors:
                 by_tid.setdefault(int(nb["turn_id"]), dict(nb))
@@ -732,9 +949,10 @@ class RawFirstStore:
         return states
 
     def has_structured_facts(self, *, user_id="default", agent_id="default") -> bool:
+        a_clause, a_args = _agent_sql(agent_id)
         row = self.conn.execute(
-            "SELECT 1 FROM memory_rules WHERE user_id=? AND agent_id=? AND status IN ('active','superseded') LIMIT 1",
-            (user_id, agent_id),
+            f"SELECT 1 FROM memory_rules WHERE user_id=? AND {a_clause} AND status IN ('active','superseded') LIMIT 1",
+            (user_id, *a_args),
         ).fetchone()
         return row is not None
 
@@ -866,12 +1084,13 @@ class RawFirstStore:
             return []
         expression = " OR ".join(f'"{t}"' for t in terms[:128])
         fetch_lim = max(int(top_n) * 3, 96)
+        a_clause, a_args = _agent_sql(agent_id)
         fts_rows = self.conn.execute(
-            """SELECT doc_id, bm25(memory_fts) AS bm25_score
-               FROM memory_fts
-               WHERE memory_fts MATCH ? AND doc_type='turn' AND user_id=? AND agent_id=?
-               ORDER BY bm25_score LIMIT ?""",
-            (expression, user_id, agent_id, fetch_lim),
+            f"""SELECT doc_id, bm25(memory_fts) AS bm25_score
+                FROM memory_fts
+                WHERE memory_fts MATCH ? AND doc_type='turn' AND user_id=? AND {a_clause}
+                ORDER BY bm25_score LIMIT ?""",
+            (expression, user_id, *a_args, fetch_lim),
         ).fetchall()
         if not fts_rows:
             return []
@@ -922,12 +1141,13 @@ class RawFirstStore:
             return []
         expression = " OR ".join(f'"{t}"' for t in terms[:128])
         fetch_lim = max(int(top_n) * 3, 96)
+        a_clause, a_args = _agent_sql(agent_id)
         fts_rows = self.conn.execute(
-            """SELECT doc_id, bm25(memory_fts) AS bm25_score
-               FROM memory_fts
-               WHERE memory_fts MATCH ? AND doc_type='rule' AND user_id=? AND agent_id=?
-               ORDER BY bm25_score LIMIT ?""",
-            (expression, user_id, agent_id, fetch_lim),
+            f"""SELECT doc_id, bm25(memory_fts) AS bm25_score
+                FROM memory_fts
+                WHERE memory_fts MATCH ? AND doc_type='rule' AND user_id=? AND {a_clause}
+                ORDER BY bm25_score LIMIT ?""",
+            (expression, user_id, *a_args, fetch_lim),
         ).fetchall()
         if not fts_rows:
             return []
@@ -1012,30 +1232,24 @@ class RawFirstStore:
         self._vec_version += 1
 
     def _ensure_vectors_loaded(self, user_id: str, agent_id: str, doc_type: str, model_name: str):
+        self._sync_external_changes()
         key = (user_id, agent_id, doc_type, model_name)
         bucket = self._vec_mem.setdefault(key, {})
         if key in self._vec_loaded:
             return bucket
-        cnt_row = self.conn.execute(
-            "SELECT count(*) AS cnt FROM memory_vectors WHERE user_id=? AND agent_id=? AND doc_type=? AND model_name=?",
+        rows = self.conn.execute(
+            """SELECT doc_id, session_id, scope_key, occurrence_start, vec
+               FROM memory_vectors
+               WHERE user_id=? AND agent_id=? AND doc_type=? AND model_name=?""",
             (user_id, agent_id, doc_type, model_name),
-        ).fetchone()
-        db_cnt = int(cnt_row["cnt"]) if cnt_row else 0
-        if db_cnt > len(bucket):
-            rows = self.conn.execute(
-                """SELECT doc_id, session_id, scope_key, occurrence_start, vec
-                   FROM memory_vectors
-                   WHERE user_id=? AND agent_id=? AND doc_type=? AND model_name=?""",
-                (user_id, agent_id, doc_type, model_name),
-            ).fetchall()
-            for r in rows:
-                did = str(r["doc_id"])
-                if did in bucket:
-                    continue
-                blob = bytes(r["vec"]) if isinstance(r["vec"], (bytes, bytearray, memoryview)) else r["vec"]
-                vec = np.frombuffer(blob, dtype="<f4").astype(np.float32, copy=True) if isinstance(blob, bytes) else np.asarray(blob, dtype=np.float32)
-                occ = float(r["occurrence_start"]) if r["occurrence_start"] is not None else None
-                bucket[did] = (str(r["session_id"]), str(r["scope_key"] or f"user:{user_id}"), occ, vec)
+        ).fetchall()
+        bucket.clear()
+        for r in rows:
+            did = str(r["doc_id"])
+            blob = bytes(r["vec"]) if isinstance(r["vec"], (bytes, bytearray, memoryview)) else r["vec"]
+            vec = np.frombuffer(blob, dtype="<f4").astype(np.float32, copy=True) if isinstance(blob, bytes) else np.asarray(blob, dtype=np.float32)
+            occ = float(r["occurrence_start"]) if r["occurrence_start"] is not None else None
+            bucket[did] = (str(r["session_id"]), str(r["scope_key"] or f"user:{user_id}"), occ, vec)
         self._vec_loaded.add(key)
         return bucket
 
@@ -1045,7 +1259,7 @@ class RawFirstStore:
         *,
         doc_type: str,
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         session_id: str | None = None,
         model_name: str = "",
         top_n: int = 50,
@@ -1055,10 +1269,12 @@ class RawFirstStore:
         q = np.asarray(query_vec, dtype=np.float32)
         if q.ndim != 1 or q.size == 0:
             return []
-        bucket = self._ensure_vectors_loaded(user_id, agent_id, doc_type, model_name)
-        if not bucket:
+        self._sync_external_changes()
+        aids = _normalize_agent_ids(agent_id)
+        buckets = [self._ensure_vectors_loaded(user_id, aid, doc_type, model_name) for aid in aids]
+        if not any(buckets):
             return []
-        cache_key = (user_id, agent_id, doc_type, session_id, model_name)
+        cache_key = (user_id, aids, doc_type, session_id, model_name)
         cached = self._mat_cache.get(cache_key)
         if cached is not None and cached[0] == self._vec_version:
             _, dids, scope_by_did, occ_by_did, mat = cached
@@ -1067,15 +1283,20 @@ class RawFirstStore:
             scope_by_did: dict[str, str] = {}
             occ_by_did: dict[str, float | None] = {}
             vecs: list[np.ndarray] = []
-            for did, (sid, skey, occ, vec) in bucket.items():
-                if session_id is not None and sid != session_id:
-                    continue
-                if vec.size != q.size:
-                    continue
-                dids.append(did)
-                scope_by_did[did] = skey
-                occ_by_did[did] = occ
-                vecs.append(vec)
+            seen_dids: set[str] = set()
+            for bucket in buckets:
+                for did, (sid, skey, occ, vec) in bucket.items():
+                    if did in seen_dids:
+                        continue
+                    if session_id is not None and sid != session_id:
+                        continue
+                    if vec.size != q.size:
+                        continue
+                    seen_dids.add(did)
+                    dids.append(did)
+                    scope_by_did[did] = skey
+                    occ_by_did[did] = occ
+                    vecs.append(vec)
             if not vecs:
                 return []
             mat = np.vstack(vecs).astype(np.float32, copy=False)

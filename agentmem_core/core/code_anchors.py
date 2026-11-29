@@ -13,6 +13,7 @@ from typing import Any
 
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.scopes import ScopeChain, normalize_scope_key
+from agentmem_core.storage.raw_first import _agent_sql
 
 ANCHOR_TYPES = ("file", "symbol", "line_range", "git_commit", "package_version")
 _GENERIC_SYMBOL_RE_TEMPLATE = r"(?:def|class|function|func|const|let|var|type|interface|struct)\s+{name}\b"
@@ -22,11 +23,34 @@ _DEP_LINE_RE = re.compile(
 
 
 def normalize_rel_path(path: str | Path) -> str:
-    """Normalize a repository-relative path into POSIX form without leading ./ or /."""
+    """Normalize a repository-relative path into POSIX form without leading ./ or /.
+
+    Rejects NUL bytes and parent-directory traversal segments (``..``).
+    """
     raw = str(path or "").replace("\\", "/").strip()
+    if "\x00" in raw:
+        raise ValueError(f"invalid path containing NUL byte: {path!r}")
     while raw.startswith("./"):
         raw = raw[2:]
-    return raw.lstrip("/")
+    cleaned = raw.lstrip("/")
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"path traversal rejected: {path!r}")
+    return "/".join(parts)
+
+
+def safe_resolve_under_root(repo_root: str | Path, rel_path: str | Path) -> Path:
+    """Resolve ``rel_path`` strictly inside ``repo_root``, blocking ``..`` and symlink escapes."""
+    rel = normalize_rel_path(rel_path)
+    root_resolved = Path(repo_root).resolve()
+    if not rel:
+        return root_resolved
+    candidate = (root_resolved / rel).resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"path escapes repo_root: {rel_path!r}") from exc
+    return candidate
 
 
 def _sha256_text(text: str) -> str:
@@ -168,8 +192,8 @@ def capture_anchor(
 ) -> CodeAnchor:
     """Capture a live content/AST/version hash anchor from ``repo_root``."""
     rel = normalize_rel_path(file_path)
-    full = Path(repo_root) / rel
-    text = full.read_text(encoding="utf-8", errors="replace") if full.is_file() else ""
+    full = safe_resolve_under_root(repo_root, rel) if rel else Path(repo_root).resolve()
+    text = full.read_text(encoding="utf-8", errors="replace") if (rel and full.is_file()) else ""
 
     if package_name:
         ver = extract_package_version(text, package_name, file_path=rel) or ""
@@ -330,11 +354,12 @@ class CodeAnchorManager:
         *,
         fact_id: str | None = None,
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         scope_chain: ScopeChain | None = None,
     ) -> list[dict]:
-        clauses = ["a.user_id=?", "a.agent_id=?", "f.status='active'"]
-        params: list[Any] = [user_id, agent_id]
+        a_clause, a_args = _agent_sql(agent_id, "a.")
+        clauses = ["a.user_id=?", a_clause, "f.status='active'"]
+        params: list[Any] = [user_id, *a_args]
         if fact_id is not None:
             clauses.append("a.fact_id=?")
             params.append(fact_id)
@@ -385,52 +410,60 @@ class CodeAnchorManager:
         for fid, fact_anchors in by_fact.items():
             reasons: list[str] = []
             for row in fact_anchors:
-                rel = normalize_rel_path(row["file_path"])
-                atype = row["anchor_type"]
                 drift: str | None = None
-
-                # Load current file text if available from memory map or repo_root
-                text: str | None = None
-                file_exists = False
-                if rel in content_norm:
-                    text = content_norm[rel]
-                    file_exists = True
-                elif root_path is not None and rel:
-                    full = root_path / rel
-                    if full.is_file():
-                        text = full.read_text(encoding="utf-8", errors="replace")
+                try:
+                    rel = normalize_rel_path(row["file_path"])
+                except ValueError:
+                    drift = f"invalid_path:{row['file_path']}"
+                    rel = ""
+                atype = row["anchor_type"]
+                if drift is None:
+                    # Load current file text if available from memory map or repo_root
+                    text: str | None = None
+                    file_exists = False
+                    if rel in content_norm:
+                        text = content_norm[rel]
                         file_exists = True
+                    elif root_path is not None and rel:
+                        try:
+                            full = safe_resolve_under_root(root_path, rel)
+                        except ValueError:
+                            drift = f"path_escape:{rel}"
+                            full = None
+                        if full is not None and full.is_file():
+                            text = full.read_text(encoding="utf-8", errors="replace")
+                            file_exists = True
 
-                if root_path is not None or rel in content_norm:
-                    if not file_exists:
-                        drift = f"file_missing:{rel}"
-                    elif atype == "package_version":
-                        cur_ver = extract_package_version(text or "", row["symbol_name"], file_path=rel)
-                        if cur_ver is None:
-                            drift = f"package_removed:{row['symbol_name']}@{rel}"
-                        elif row["version_spec"] and cur_ver != row["version_spec"]:
-                            drift = f"package_version_changed:{row['symbol_name']}({row['version_spec']}->{cur_ver})"
-                    elif atype == "symbol":
-                        sym_src = extract_symbol_source(text or "", row["symbol_name"], suffix=Path(rel).suffix)
-                        if sym_src is None:
-                            drift = f"symbol_removed:{rel}::{row['symbol_name']}"
-                        elif row["content_hash"] and _sha256_text(sym_src) != row["content_hash"]:
-                            drift = f"symbol_modified:{rel}::{row['symbol_name']}"
-                    elif atype == "line_range" and row["line_start"] is not None:
-                        lines = (text or "").splitlines()
-                        s = max(1, int(row["line_start"]))
-                        e = int(row["line_end"]) if row["line_end"] is not None else s
-                        snippet = "\n".join(lines[s - 1 : e])
-                        if not snippet:
-                            drift = f"lines_missing:{rel}:{s}-{e}"
-                        elif row["content_hash"] and _sha256_text(snippet) != row["content_hash"]:
-                            drift = f"lines_modified:{rel}:{s}-{e}"
-                    else:
-                        if row["content_hash"] and _sha256_text(text or "") != row["content_hash"]:
-                            drift = f"file_modified:{rel}"
-                elif rel in changed_norm:
-                    # Event-driven change notification without disk inspection
-                    drift = f"file_changed:{rel}"
+                    if drift is None and (root_path is not None or rel in content_norm):
+                        if not file_exists:
+                            drift = f"file_missing:{rel}"
+                        elif atype == "package_version":
+                            cur_ver = extract_package_version(text or "", row["symbol_name"], file_path=rel)
+                            if cur_ver is None:
+                                drift = f"package_removed:{row['symbol_name']}@{rel}"
+                            elif row["version_spec"] and cur_ver != row["version_spec"]:
+                                drift = f"package_version_changed:{row['symbol_name']}({row['version_spec']}->{cur_ver})"
+                        elif atype == "symbol":
+                            sym_src = extract_symbol_source(text or "", row["symbol_name"], suffix=Path(rel).suffix)
+                            if sym_src is None:
+                                drift = f"symbol_removed:{rel}::{row['symbol_name']}"
+                            elif row["content_hash"] and _sha256_text(sym_src) != row["content_hash"]:
+                                drift = f"symbol_modified:{rel}::{row['symbol_name']}"
+                        elif atype == "line_range" and row["line_start"] is not None:
+                            lines = (text or "").splitlines()
+                            s = max(1, int(row["line_start"]))
+                            e = int(row["line_end"]) if row["line_end"] is not None else s
+                            snippet = "\n".join(lines[s - 1 : e])
+                            if not snippet:
+                                drift = f"lines_missing:{rel}:{s}-{e}"
+                            elif row["content_hash"] and _sha256_text(snippet) != row["content_hash"]:
+                                drift = f"lines_modified:{rel}:{s}-{e}"
+                        else:
+                            if row["content_hash"] and _sha256_text(text or "") != row["content_hash"]:
+                                drift = f"file_modified:{rel}"
+                    elif drift is None and rel in changed_norm:
+                        # Event-driven change notification without disk inspection
+                        drift = f"file_changed:{rel}"
 
                 new_status = "stale" if drift else "fresh"
                 self.store.conn.execute(
@@ -465,19 +498,27 @@ class CodeAnchorManager:
         active_files: list[str] | tuple[str, ...] = (),
         active_symbols: list[str] | tuple[str, ...] = (),
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         scope_chain: ScopeChain | None = None,
         include_stale: bool = False,
         limit: int = 20,
     ) -> list[dict]:
         """O(log N) direct anchor lookup for C3 zero-LLM ambient context injection."""
-        norm_files = [normalize_rel_path(p) for p in active_files if str(p).strip()]
+        norm_files: list[str] = []
+        for p in active_files:
+            if not str(p).strip():
+                continue
+            try:
+                norm_files.append(normalize_rel_path(p))
+            except ValueError:
+                continue
         norm_syms = [str(s).strip() for s in active_symbols if str(s).strip()]
         if not norm_files and not norm_syms:
             return []
 
         match_clauses: list[str] = []
-        params: list[Any] = [user_id, agent_id]
+        a_clause, a_args = _agent_sql(agent_id, "a.")
+        params: list[Any] = [user_id, *a_args]
         if norm_files:
             ph = ",".join("?" for _ in norm_files)
             match_clauses.append(f"a.file_path IN ({ph})")
@@ -489,7 +530,7 @@ class CodeAnchorManager:
 
         clauses = [
             "a.user_id=?",
-            "a.agent_id=?",
+            a_clause,
             "m.status='active'",
             f"({' OR '.join(match_clauses)})",
         ]
