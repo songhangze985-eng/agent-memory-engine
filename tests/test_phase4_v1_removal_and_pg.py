@@ -11,13 +11,10 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from agentmem_core.cli import main as cli_main
 from agentmem_core.core import UnifiedMemoryEngine
-from agentmem_core.engine import CognitiveMemoryEngine
 from agentmem_core.migration import migrate_v1_to_raw_first
-from agentmem_core.server import create_app
 from agentmem_core.storage.postgres import PostgresStore, _PG_SCHEMA
 from agentmem_core.storage.raw_first import RawFirstStore
 
@@ -336,6 +333,10 @@ def test_postgres_ddl_aligned_strictly_to_6_plus_1():
 
 
 def test_server_releases_lock_across_slow_llm_io_and_serves_v1_tasks(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from agentmem_core.server import create_app
+
     llm_entered = threading.Event()
     release_llm = threading.Event()
 
