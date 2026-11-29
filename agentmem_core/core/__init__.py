@@ -1,6 +1,13 @@
 """Unified memory engine core package."""
 from agentmem_core.core.ambient import AmbientPlanner, BudgetExceededError, enforce_llm_budget
-from agentmem_core.core.code_anchors import CodeAnchor, CodeAnchorManager, capture_anchor
+from agentmem_core.core.code_anchors import (
+    CodeAnchor,
+    CodeAnchorManager,
+    capture_anchor,
+    find_enclosing_symbols,
+    list_symbols_in_source,
+    set_treesitter_extractor,
+)
 from agentmem_core.core.engine import ProfileBinding, UnifiedMemoryEngine
 from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import FACT_KINDS, STALENESS_STATES, UnifiedFactLedger
@@ -30,7 +37,10 @@ __all__ = [
     "build_query_plan",
     "capture_anchor",
     "enforce_llm_budget",
+    "find_enclosing_symbols",
     "list_profiles",
+    "list_symbols_in_source",
     "load_profile",
     "normalize_scope_key",
+    "set_treesitter_extractor",
 ]

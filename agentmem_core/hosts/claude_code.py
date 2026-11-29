@@ -7,11 +7,18 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from agentmem_core.core.code_anchors import normalize_rel_path
+from agentmem_core.core.code_anchors import (
+    find_enclosing_symbols,
+    normalize_rel_path,
+    safe_resolve_under_root,
+)
 from agentmem_core.core.engine import UnifiedMemoryEngine
-from agentmem_core.core.signals import AgentEvent
+from agentmem_core.core.signals import AgentEvent, extract_traceback_symbols
 
 _FILE_PATH_HINT = re.compile(r"\b([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|toml|json|yaml|yml|sql|sh|md))\b")
+_SYMBOL_HINT_RE = re.compile(
+    r"(?:::([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)|`([A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)?)(?:\(\))?`)"
+)
 _REPO_CORRECTION_HINT = re.compile(
     r"(?:`[^`]+`|\b(?:pytest|uv\s+run|poetry|npm|pnpm|yarn|cargo|go\s+test|make|docker|uvicorn|mypy|ruff|eslint|tsc|git\s+|src/|tests/|repo|repository|branch|migration|makefile|dockerfile)\b|"
     r"本仓库|这个仓库|本项目|这个项目|代码库|单测|测试命令|提交代码|不要提交|构建命令)",
@@ -43,6 +50,63 @@ def _safe_extract_files(text: str) -> list[str]:
             seen.add(rel)
             out.append(rel)
     return out
+
+
+def _extract_prompt_symbols(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _SYMBOL_HINT_RE.finditer(text or ""):
+        cand = (m.group(1) or m.group(2) or "").strip()
+        if not cand or len(cand) < 2 or "." in cand and cand.split(".")[-1] in {"py", "ts", "tsx", "js", "jsx", "go", "rs", "md", "json", "toml", "yaml", "yml"}:
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return out
+
+
+def _extract_edited_symbols(repo_root: Path | None, rel_path: str, tool_input: dict[str, Any]) -> list[str]:
+    """Locate enclosing symbol names for lines modified by Write/Edit/MultiEdit."""
+    if repo_root is None or not rel_path:
+        return []
+    try:
+        full = safe_resolve_under_root(repo_root, rel_path)
+    except ValueError:
+        return []
+    if not full.is_file():
+        return []
+    file_text = full.read_text(encoding="utf-8", errors="replace")
+    snippets: list[str] = []
+    for key in ("new_string", "new_str"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            snippets.append(val)
+    for edit in tool_input.get("edits") or ():
+        if isinstance(edit, dict):
+            val = edit.get("new_string") or edit.get("new_str")
+            if isinstance(val, str) and val.strip():
+                snippets.append(val)
+
+    changed_lines: set[int] = set()
+    for snip in snippets:
+        idx = file_text.find(snip)
+        if idx != -1:
+            start_line = file_text.count("\n", 0, idx) + 1
+            line_count = max(1, snip.count("\n") + 1)
+            for ln in range(start_line, start_line + line_count):
+                changed_lines.add(ln)
+            continue
+        # Fallback: locate first non-empty line of the replacement snippet
+        first_nonempty = next((ln.strip() for ln in snip.splitlines() if ln.strip()), "")
+        if first_nonempty:
+            for lno, line in enumerate(file_text.splitlines(), start=1):
+                if first_nonempty in line:
+                    changed_lines.add(lno)
+                    break
+
+    if not changed_lines:
+        return []
+    return find_enclosing_symbols(file_text, changed_lines, suffix=full.suffix)
 
 
 def _infer_correction_scope(prompt: str, *, user_id: str, repo_id: str, active_files: list[str]) -> str:
@@ -156,9 +220,10 @@ def handle_claude_code_hook(
     if ev == "UserPromptSubmit":
         prompt = str(payload.get("prompt") or payload.get("user_prompt") or "")
         active_files = _safe_extract_files(prompt)
+        active_symbols = _extract_prompt_symbols(prompt)
         corr_scope = _infer_correction_scope(prompt, user_id=user_id, repo_id=eff_repo, active_files=active_files)
         corr = engine.ingest_event(
-            AgentEvent(event_type="user_message", text=prompt, file_paths=tuple(active_files)),
+            AgentEvent(event_type="user_message", text=prompt, file_paths=tuple(active_files), symbols=tuple(active_symbols)),
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
@@ -170,6 +235,7 @@ def handle_claude_code_hook(
         amb = engine.ambient_context(
             prompt,
             active_files=active_files,
+            active_symbols=active_symbols,
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,
@@ -210,12 +276,14 @@ def handle_claude_code_hook(
         if tool_name in {"Write", "Edit", "MultiEdit"}:
             fpath = tool_input.get("file_path") or tool_input.get("path") or ""
             rel = _relativize(fpath, root)
+            edited_syms = _extract_edited_symbols(root, rel, tool_input)
             res = engine.ingest_event(
                 AgentEvent(
                     event_type="file_edit",
                     tool_name=tool_name,
                     text=str(tool_input.get("new_string") or tool_input.get("content") or "")[:240],
                     file_paths=(rel,) if rel else (),
+                    symbols=tuple(edited_syms),
                 ),
                 user_id=user_id,
                 agent_id=agent_id,
@@ -224,10 +292,13 @@ def handle_claude_code_hook(
                 repo_root=root,
                 profile=profile,
             )
-            return {"continue": True, "event": "PostToolUse", "result": res}
+            return {"continue": True, "event": "PostToolUse", "result": res, "edited_symbols": edited_syms}
 
         cmd = str(tool_input.get("command") or "")
-        files = _safe_extract_files(cmd + "\n" + resp_text)
+        combined = cmd + "\n" + resp_text
+        trace_pairs = extract_traceback_symbols(combined)
+        files = list(dict.fromkeys([*_safe_extract_files(combined), *(f for f, _ in trace_pairs if f)]))
+        trace_syms = list(dict.fromkeys(s for _, s in trace_pairs if s))
         res = engine.ingest_event(
             AgentEvent(
                 event_type="tool_result",
@@ -236,6 +307,7 @@ def handle_claude_code_hook(
                 exit_code=int(exit_code) if exit_code is not None else None,
                 text=resp_text.strip(),
                 file_paths=tuple(files),
+                symbols=tuple(trace_syms),
             ),
             user_id=user_id,
             agent_id=agent_id,

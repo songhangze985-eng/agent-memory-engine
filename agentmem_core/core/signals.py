@@ -9,7 +9,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from agentmem_core.core.code_anchors import CodeAnchor, normalize_rel_path
+from agentmem_core.core.code_anchors import (
+    CodeAnchor,
+    extract_symbol_source,
+    normalize_rel_path,
+    safe_resolve_under_root,
+)
 from agentmem_core.core.profiles import MemoryProfile, load_profile
 from agentmem_core.core.scopes import normalize_override_key, resolve_write_scope
 from agentmem_core.redact import redact_secrets
@@ -32,6 +37,55 @@ _USER_CORRECTION_RE = re.compile(
     re.I,
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_PY_TRACE_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+\d+,\s+in\s+([A-Za-z_]\w*)')
+_PYTEST_NODE_RE = re.compile(r"\b([A-Za-z0-9_./-]+\.py)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)")
+_JS_TRACE_RE = re.compile(r"\bat\s+(?:async\s+)?([A-Za-z_$][\w$.]*)\s+\(([^():\n]+):\d+:\d+\)")
+_GO_TRACE_RE = re.compile(r"\b(?:\(\*?([A-Za-z_]\w*)\)\.|([A-Za-z_]\w*)\.)([A-Za-z_]\w*)\(")
+_RUST_TRACE_RE = re.compile(r"\b([A-Za-z_]\w*::[A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\b")
+_SKIP_TRACE_SYMS = frozenset({"<module>", "<listcomp>", "<dictcomp>", "<genexpr>", "Object", "Module", "anonymous"})
+
+
+def extract_traceback_symbols(text: str) -> list[tuple[str, str]]:
+    """Extract ``(file_path_or_empty, symbol_name)`` pairs from Python/pytest/JS/TS/Go/Rust tracebacks."""
+    if not text:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(fpath: str, sym: str) -> None:
+        s = sym.strip()
+        if not s or s in _SKIP_TRACE_SYMS or s.startswith("<"):
+            return
+        norm_f = ""
+        if fpath.strip():
+            try:
+                norm_f = normalize_rel_path(fpath.strip())
+            except ValueError:
+                norm_f = ""
+        key = (norm_f, s)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    for m in _PY_TRACE_RE.finditer(text):
+        _add(m.group(1), m.group(2))
+    for m in _PYTEST_NODE_RE.finditer(text):
+        sym = m.group(2).replace("::", ".")
+        _add(m.group(1), sym)
+    for m in _JS_TRACE_RE.finditer(text):
+        _add(m.group(2), m.group(1))
+    for m in _GO_TRACE_RE.finditer(text):
+        recv = m.group(1) or m.group(2)
+        fn = m.group(3)
+        if recv and fn and not recv.islower():
+            _add("", f"{recv}.{fn}")
+        elif fn:
+            _add("", fn)
+    for m in _RUST_TRACE_RE.finditer(text):
+        parts = m.group(1).split("::")
+        if len(parts) >= 2:
+            _add("", "::".join(parts[-2:]))
+    return out
 
 
 @dataclass(frozen=True)
@@ -374,7 +428,7 @@ class SignalExtractor:
 
             slug = _slug(ev.override_key or ev_text[:48])
             path = f"/corrections/{slug}.md"
-            anchors = self._build_anchors(ev.file_paths, ev.symbols)
+            anchors = self._build_anchors(ev.file_paths, ev.symbols, repo_root=repo_root)
             rule_res = self.engine.ingest_rule(
                 path,
                 title=f"User Correction: {ev_text.strip()[:48]}",
@@ -431,6 +485,9 @@ class SignalExtractor:
             pending = self._load_queue(self._NS_FAILURES, user_id, agent_id, session_id, now=now)
 
             if is_failure:
+                trace_pairs = extract_traceback_symbols(ev_text)
+                inferred_syms = [s for _, s in trace_pairs if s]
+                inferred_files = [f for f, _ in trace_pairs if f]
                 pending.append(
                     {
                         "family": fam,
@@ -438,8 +495,8 @@ class SignalExtractor:
                         "tool_name": ev.tool_name,
                         "error_signature": err_sig or f"{fam} failed",
                         "text": ev_text[:500],
-                        "file_paths": list(ev.file_paths),
-                        "symbols": list(ev.symbols),
+                        "file_paths": list(dict.fromkeys([*ev.file_paths, *inferred_files])),
+                        "symbols": list(dict.fromkeys([*ev.symbols, *inferred_syms])),
                         "timestamp": now,
                     }
                 )
@@ -510,7 +567,7 @@ class SignalExtractor:
 
             rule_slug = _slug(f"{fam}_{failure['error_signature'][:36]}")
             path = f"/learned/{rule_slug}.md"
-            anchors = self._build_anchors(all_files, all_syms)
+            anchors = self._build_anchors(all_files, all_syms, repo_root=repo_root)
             rule_res = self.engine.ingest_rule(
                 path,
                 title=f"Fix {fam}: {failure['error_signature'][:42]}",
@@ -551,16 +608,67 @@ class SignalExtractor:
         return {"signal": None, "written": False, "reason": "ignored_event_type", "fact_id": None}
 
     @staticmethod
-    def _build_anchors(files: list[str] | tuple[str, ...], symbols: list[str] | tuple[str, ...]) -> list[CodeAnchor]:
+    def _build_anchors(
+        files: list[str] | tuple[str, ...],
+        symbols: list[str] | tuple[str, ...],
+        *,
+        repo_root: str | Path | None = None,
+    ) -> list[CodeAnchor]:
         anchors: list[CodeAnchor] = []
-        norm_files = [normalize_rel_path(f) for f in files if str(f).strip()]
-        if symbols and norm_files:
+        norm_files: list[str] = []
+        for f in files:
+            if not str(f).strip():
+                continue
+            try:
+                nf = normalize_rel_path(f)
+            except ValueError:
+                continue
+            if nf and nf not in norm_files:
+                norm_files.append(nf)
+        norm_syms = list(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
+
+        if not norm_files:
+            return anchors
+
+        # When repo_root is known, ignore phantom/external paths that don't exist in this repo
+        # (e.g. venv site-packages or test paths from logs) so they don't trigger immediate false staleness.
+        existing_texts: dict[str, tuple[str, str]] = {}
+        if repo_root is not None:
+            for nf in norm_files:
+                try:
+                    full = safe_resolve_under_root(repo_root, nf)
+                except ValueError:
+                    continue
+                if full.is_file():
+                    existing_texts[nf] = (full.read_text(encoding="utf-8", errors="replace"), full.suffix)
+            if existing_texts:
+                norm_files = [f for f in norm_files if f in existing_texts]
+
+        if not norm_syms:
+            return [CodeAnchor(file_path=f, anchor_type="file") for f in norm_files]
+
+        # When repo_root is available, bind each symbol to the exact file that defines it
+        # so sibling-function or unrelated-file edits do NOT cause false staleness.
+        symbol_bound_files: set[str] = set()
+        seen_pairs: set[tuple[str, str]] = set()
+        if existing_texts:
+            for sym in norm_syms:
+                for nf, (txt, suf) in existing_texts.items():
+                    if extract_symbol_source(txt, sym, suffix=suf) is not None:
+                        if (nf, sym) not in seen_pairs:
+                            seen_pairs.add((nf, sym))
+                            anchors.append(CodeAnchor(file_path=nf, anchor_type="symbol", symbol_name=sym))
+                            symbol_bound_files.add(nf)
+                        break
+
+        if not anchors:
+            # Fallback when repo_root was not supplied or symbol wasn't found on disk
             primary = norm_files[0]
-            for sym in symbols:
+            for sym in norm_syms:
                 anchors.append(CodeAnchor(file_path=primary, anchor_type="symbol", symbol_name=sym))
-            for f in norm_files[1:]:
-                anchors.append(CodeAnchor(file_path=f, anchor_type="file"))
-        else:
-            for f in norm_files:
+            symbol_bound_files.add(primary)
+
+        for f in norm_files:
+            if f not in symbol_bound_files:
                 anchors.append(CodeAnchor(file_path=f, anchor_type="file"))
         return anchors

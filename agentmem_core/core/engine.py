@@ -629,9 +629,14 @@ class UnifiedMemoryEngine:
         scope_chain: ScopeChain | list[str] | tuple[str, ...] | str | None = None,
         fact_id: str | None = None,
         timestamp: float | None = None,
+        all_agents: bool = False,
     ) -> dict:
         """C1: Verify code anchors against workspace or changed files and mark drifted facts ``stale``."""
-        read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
+        if all_agents:
+            seen = list(dict.fromkeys([agent_id, *self.store.distinct_agents_for_user(user_id)]))
+            read_agents: str | tuple[str, ...] = tuple(seen) if len(seen) > 1 else seen[0]
+        else:
+            read_agents = self.resolve_read_agent_ids(user_id=user_id, agent_id=agent_id, repo_id=repo_id)
         return self.anchors.verify_anchors(
             repo_root=repo_root,
             changed_files=changed_files,

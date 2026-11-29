@@ -343,6 +343,11 @@ class AmbientPlanner:
             scoped, overridden = apply_scope_precedence(enriched, eff_chain, suppress_overridden=True)
             final_candidates, excluded_stale_ids = _apply_stale_policy(scoped, spec.stale_policy)
             selected = final_candidates[:eff_top_k]
+            anchor_map = (
+                self.engine.anchors.anchors_for_facts([i["id"] for i in selected])
+                if (spec.enable_code_anchors and selected)
+                else {}
+            )
 
             # 7. Bounded token packing
             remaining = max(0, eff_budget - prefix_tokens)
@@ -366,7 +371,16 @@ class AmbientPlanner:
                     cost = c_cost
                 lines.append(line)
                 used += cost
-                packed_items.append({k: v for k, v in item.items() if k != "_ambient_score"})
+                out_item = {k: v for k, v in item.items() if k != "_ambient_score"}
+                linked = anchor_map.get(out_item["id"], ())
+                if linked:
+                    afiles = list(dict.fromkeys(a["file_path"] for a in linked if a.get("file_path")))
+                    asyms = list(dict.fromkeys(a["symbol_name"] for a in linked if a.get("symbol_name")))
+                    if afiles:
+                        out_item["anchor_files"] = afiles
+                    if asyms:
+                        out_item["anchor_symbols"] = asyms
+                packed_items.append(out_item)
 
             dynamic = "\n".join(lines)
             dyn_tokens = estimate_tokens(dynamic)
