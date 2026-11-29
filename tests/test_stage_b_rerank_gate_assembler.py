@@ -5,8 +5,8 @@ from hashlib import sha256
 import pytest
 
 from agentmem_core import CognitiveMemoryEngine
-from agentmem_core.distance import BELT, INNER, OUTER, bipolar_weight, compute_bipolar_radius
 from agentmem_core.gate import precision_gate
+from agentmem_core.lifecycle import BELT, INNER, OUTER
 from agentmem_core.reranker import CalibratedLocalReranker, OpenAICompatibleReranker
 from agentmem_core.textutil import estimate_tokens
 from agentmem_core.vector import HashedTfidfEmbedder
@@ -27,14 +27,6 @@ class FixedScores:
     def score(self, query, candidates):
         self.seen.append([fact["id"] for fact in candidates])
         return [self.by_text.get(fact["plain"], 0.8) for fact in candidates]
-
-
-def test_exact_poles_and_center():
-    peak = compute_bipolar_radius({"source_turn_ids": list(range(8))}, 8)
-    edge = compute_bipolar_radius({"source_turn_ids": [1], "isolated": True}, 8)
-    assert (peak, edge) == (0.0, 1.0)
-    assert bipolar_weight(peak) == bipolar_weight(edge) == 1.0
-    assert bipolar_weight(compute_bipolar_radius({"source_turn_ids": [1, 2]}, 8)) == 0.10
 
 
 def test_history_has_status_weight_and_explicit_chronology():

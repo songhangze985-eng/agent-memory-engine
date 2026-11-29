@@ -235,6 +235,27 @@ def dream_beliefs(
         f for f in engine.store.snapshot(scope=owner, include_cold=False, include_superseded=False)
         if f.get("memory_type") == "fact" and f.get("epistemic_scope") != "opinion" and f.get("source_turn_ids")
     ]
+    covered_tids = {int(t) for f in facts for t in (f.get("source_turn_ids") or ())}
+    raw_rows = engine.store.conn.execute(
+        """SELECT turn_id, role, speaker, text, event_ts, mention_time
+           FROM raw_turns
+           WHERE user_id=? AND agent_id=? AND status='active' AND role != 'system'
+           ORDER BY turn_id ASC""",
+        (user_id, agent_id),
+    ).fetchall()
+    for r in raw_rows:
+        tid = int(r["turn_id"])
+        if tid in covered_tids:
+            continue
+        facts.append({
+            "id": f"turn:{tid}",
+            "plain": r["text"],
+            "speaker": r["speaker"] or r["role"],
+            "role": r["role"],
+            "event_time_start": float(r["event_ts"]),
+            "mention_time": float(r["mention_time"] if r["mention_time"] is not None else r["event_ts"]),
+            "source_turn_ids": [tid],
+        })
     if not facts:
         return {"belief_ids": [], "mode": "none", "count": 0}
 
@@ -250,55 +271,36 @@ def dream_beliefs(
         proposals = synthesize_beliefs_deterministic(facts)
 
     belief_ids: list[str] = []
-    for prop in proposals:
-        text = prop["text"].strip()
-        turns = prop["source_turn_ids"]
-        refs = prop["derived_from_ids"]
-        if not text or not turns:
-            continue
-        # Persist directly into unified facts table (epistemic_scope='opinion', mandatory source_turn_ids)
-        # Note: remember() validates turns belong to session_id; use the first turn's real session!
-        turn_rows = engine.store.get_turn_window(turns[:1], 0, user_id, agent_id, by_id=True)
-        turn_session = turn_rows[0]["session_id"] if turn_rows else session_id
-        same_session_turns = [
-            r["turn_id"]
-            for r in engine.store.get_turn_window(turns, 0, user_id, agent_id, by_id=True)
-            if r["session_id"] == turn_session
-        ] or turns[:1]
+    with engine.store.transaction():
+        for prop in proposals:
+            text = prop["text"].strip()
+            turns = sorted(set(int(t) for t in prop["source_turn_ids"]))
+            refs = list(dict.fromkeys(str(r) for r in prop["derived_from_ids"]))
+            if not text or not turns:
+                continue
+            turn_rows = engine.store.get_turn_window(turns[:1], 0, user_id, agent_id, by_id=True)
+            turn_session = turn_rows[0]["session_id"] if turn_rows else session_id
+            row = engine.store.insert_rule(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=turn_session,
+                kind="belief",
+                memory_type="fact",
+                epistemic_scope="opinion",
+                scope_key=f"user:{user_id}" if user_id else "global",
+                title=f"Belief ({prop.get('domain', 'theme')})",
+                plain=text,
+                index_summary=text[:50],
+                confidence=float(prop.get("confidence", 0.82)),
+                verification_status="verified",
+                salience_tag="normal",
+                always_active=False,
+                source_turn_ids=turns,
+                derived_from_ids=refs,
+                timestamp=now,
+            )
+            belief_ids.append(row["id"])
 
-        fact_id = engine.remember(
-            text,
-            memory_type="fact",
-            source_turn_ids=same_session_turns,
-            epistemic_scope="opinion",
-            confidence=float(prop.get("confidence", 0.82)),
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=turn_session,
-            timestamp=now,
-        )
-        # Store all cross-session source_turn_ids & derived_from_ids cleanly on the belief fact
-        import json
-
-        engine.store.conn.execute(
-            "UPDATE facts SET source_turn_ids=?, derived_from_ids=? WHERE id=?",
-            (json.dumps(sorted(set(turns))), json.dumps(list(dict.fromkeys(refs))), fact_id),
-        )
-        ledger.attach(
-            fact_id=fact_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            kind="belief",
-            title=f"Belief ({prop.get('domain', 'theme')})",
-            content=text,
-            verification_status="verified",
-            salience_tag="normal",
-            always_active=False,
-            timestamp=now,
-        )
-        belief_ids.append(fact_id)
-
-    engine.store.commit()
     return {
         "belief_ids": belief_ids,
         "mode": "llm" if used_llm else "deterministic",

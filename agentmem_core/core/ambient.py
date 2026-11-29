@@ -167,7 +167,7 @@ class AmbientPlanner:
                     anchor_hit_ids.add(fid)
                     candidates_by_id[fid] = {**row, "_ambient_score": 2.0, "ambient_source": "code_anchor"}
 
-            # 3. Exact Identifier & Version lookup (zero-confusion precision path)
+            # 3. Exact Identifier & Version lookup (zero-confusion precision path over rules & raw_turns)
             if identifiers:
                 exact_rows = self.engine.store.search_exact_identifiers(
                     list(identifiers),
@@ -186,8 +186,40 @@ class AmbientPlanner:
                     merged_row["exact_ident_hit"] = True
                     merged_row["ambient_source"] = prev["ambient_source"] if prev and prev.get("ambient_source") == "code_anchor" else "exact_identifier"
                     candidates_by_id[fid] = merged_row
+                turn_exact = self.engine.store.search_turn_identifiers(
+                    [item.ident_norm for item in identifiers],
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=None,
+                    include_superseded=False,
+                    top_n=eff_top_k,
+                )
+                for row in turn_exact:
+                    tid = int(row["turn_id"])
+                    fid = f"turn:{tid}"
+                    prev = candidates_by_id.get(fid)
+                    score = max(1.75, prev["_ambient_score"]) if prev else 1.75
+                    candidates_by_id[fid] = {
+                        **(prev or {}),
+                        "id": fid,
+                        "turn_id": tid,
+                        "plain": strip_step_tags(row["text"]).strip(),
+                        "text": strip_step_tags(row["text"]).strip(),
+                        "status": row.get("status", "active"),
+                        "scope_key": row.get("scope_key") or (f"user:{user_id}" if user_id else "global"),
+                        "override_key": row.get("override_key") or "",
+                        "source_turn_ids": [tid],
+                        "event_time_start": float(row["event_ts"]),
+                        "kind": "world",
+                        "verification_status": "verified",
+                        "staleness_status": "fresh",
+                        "stale_reason": "",
+                        "exact_ident_hit": True,
+                        "_ambient_score": score,
+                        "ambient_source": "exact_identifier",
+                    }
 
-            # 4. Fast SQLite/PG FTS5 lexical search on facts (sub-millisecond, 0 LLM, 0 neural)
+            # 4. Fast SQLite/PG FTS5 lexical search on structured rules & raw_turns (0 LLM, 0 vectors)
             if combined_query:
                 lex_rows = self.engine.store.search_lexical(
                     combined_query,
@@ -206,7 +238,6 @@ class AmbientPlanner:
                     f_stems = stem_terms(f_text)
                     overlap = len(q_stems & f_stems)
                     overlap_ratio = overlap / max(1, len(q_stems))
-                    # Strict anti-false-injection floor: require meaningful lexical match unless exact/version hit
                     version_hit = bool(versions and any(str(v) in f_text for v in versions))
                     if not version_hit and (overlap < 2 and overlap_ratio < max(min_overlap_ratio, 0.50)):
                         continue
@@ -221,6 +252,53 @@ class AmbientPlanner:
                         merged_lex["overlap_ratio"] = round(overlap_ratio, 4)
                         merged_lex["ambient_source"] = prev["ambient_source"] if prev and prev.get("ambient_source") == "code_anchor" else "lexical_fts"
                         candidates_by_id[fid] = merged_lex
+
+                turn_lex_rows = self.engine.store.search_raw_turns_fts(
+                    combined_query,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=None,
+                    include_superseded=False,
+                    top_n=max(eff_top_k * 2, 16),
+                )
+                for rank_idx, trow in enumerate(turn_lex_rows):
+                    if trow.get("role") == "system":
+                        continue
+                    tid = int(trow["turn_id"])
+                    fid = f"turn:{tid}"
+                    bm25_raw = abs(float(trow.get("bm25_score") or 0.0))
+                    f_text = strip_step_tags(trow.get("text") or "").strip()
+                    f_stems = stem_terms(f_text)
+                    overlap = len(q_stems & f_stems)
+                    overlap_ratio = overlap / max(1, len(q_stems))
+                    version_hit = bool(versions and any(str(v) in f_text for v in versions))
+                    if not version_hit and (overlap < 2 and overlap_ratio < max(min_overlap_ratio, 0.50)):
+                        continue
+                    if not version_hit and overlap_ratio < min_overlap_ratio:
+                        continue
+                    score = (1.2 if version_hit else 0.0) + overlap_ratio + 0.14 / (rank_idx + 1) + min(0.25, bm25_raw * 0.02)
+                    prev = candidates_by_id.get(fid)
+                    if prev is None or score > prev["_ambient_score"]:
+                        candidates_by_id[fid] = {
+                            **(prev or {}),
+                            "id": fid,
+                            "turn_id": tid,
+                            "plain": f_text,
+                            "text": f_text,
+                            "status": trow.get("status", "active"),
+                            "scope_key": trow.get("scope_key") or (f"user:{user_id}" if user_id else "global"),
+                            "override_key": trow.get("override_key") or "",
+                            "source_turn_ids": [tid],
+                            "event_time_start": float(trow["event_ts"]),
+                            "kind": "world",
+                            "verification_status": "verified",
+                            "staleness_status": "fresh",
+                            "stale_reason": "",
+                            "_ambient_score": score,
+                            "lexical_overlap": overlap,
+                            "overlap_ratio": round(overlap_ratio, 4),
+                            "ambient_source": "raw_turns_fts",
+                        }
 
             # 5. Enrich unified metadata (scope_key, override_key, vfs_path, staleness_status)
             all_ids = list(candidates_by_id.keys())

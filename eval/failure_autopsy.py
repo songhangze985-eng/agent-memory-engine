@@ -21,7 +21,7 @@ from eval.membench_static import sample_items
 from eval.metrics import evidence_metrics, mean, percentile
 from eval.paired import evaluate_pair, make_engine
 from eval.static_report import number, table, write_result
-from agentmem_core.distance import BELT
+from agentmem_core.lifecycle import BELT
 from agentmem_core.gate import precision_gate
 from agentmem_core.linguistics import stem_terms
 from agentmem_core.retrieval import operators

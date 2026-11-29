@@ -16,11 +16,11 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `fact + rule + code-anchor + scope-chain` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `dataset` | `realmem_hybrid_project_suite(checks=8)` |
 | `dataset_sha256` | `synthetic/in-memory` |
-| `timestamp_utc` | `2026-11-24T06:22:27Z` |
+| `timestamp_utc` | `2026-11-29T05:18:53Z` |
 
 - **Gate Status**: `PASS` (`8/8` checks passed)
 
@@ -32,5 +32,5 @@
 | `zero_cross_repo_contamination` | **PASS** | atlas-api and zephyr-ui strictly isolated |
 | `coding_signal_ambient_hit` | **PASS** | fail_to_pass rule recalled with 0 LLM calls |
 | `mid_project_stale_excluded` | **PASS** | pydantic upgrade flagged & excluded stale rule |
-| `hybrid_knowledge_update` | **PASS** | response=Project Atlas launch budget is now 28000 USD after Q2 approval. |
+| `hybrid_knowledge_update` | **PASS** | response=Project Atlas launch budget is 15000 USD and target launch city is Tokyo. Projec |
 | `dual_profile_non_interference` | **PASS** | conversational routing unaffected by coding rules |

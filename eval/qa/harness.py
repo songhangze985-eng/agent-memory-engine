@@ -334,8 +334,9 @@ def _eval_vfs_group(
                     timestamp=turn.timestamp,
                     speaker=turn.speaker,
                 )
-                tid_to_ref[rec.transcript_id] = turn.ref
-                tid_to_session[rec.transcript_id] = turn.session
+                tid = rec["transcript_id"] if isinstance(rec, dict) else rec.transcript_id
+                tid_to_ref[tid] = turn.ref
+                tid_to_session[tid] = turn.session
                 if per_turn:
                     vfs.write(
                         f"/turns/t_{ordinal:05d}.md",
@@ -344,11 +345,11 @@ def _eval_vfs_group(
                         content=turn.text,
                         layer="L2",
                         verification_status="verified",
-                        source_transcript_ids=[rec.transcript_id],
+                        source_transcript_ids=[tid],
                         timestamp=turn.timestamp,
                     )
                 else:
-                    by_session.setdefault(turn.session, []).append((rec.transcript_id, turn))
+                    by_session.setdefault(turn.session, []).append((tid, turn))
 
             if not per_turn:
                 for ordinal, (orig_session, entries) in enumerate(by_session.items()):

@@ -70,7 +70,7 @@ def test_fts_symbol_migration_rebuilds_raw_hot_and_cold(tmp_path):
     original.decay_and_archive(timestamp=100 * 86400, cold_inactive_days=90)
     original.store.close()
     with sqlite3.connect(path) as conn:
-        for name in ("facts_fts", "facts_cold_fts", "raw_turns_fts"):
+        for name in ("facts_fts", "raw_turns_fts"):
             conn.execute(f"DROP TABLE {name}")
             columns = "fact_id UNINDEXED,user_id UNINDEXED,agent_id UNINDEXED," if name != "raw_turns_fts" else ""
             conn.execute(f"CREATE VIRTUAL TABLE {name} USING fts5({columns}fts_tokens, tokenize='unicode61')")

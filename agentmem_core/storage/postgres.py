@@ -30,21 +30,10 @@ CREATE TABLE IF NOT EXISTS facts_fts (
   fact_id TEXT NOT NULL, user_id TEXT NOT NULL, agent_id TEXT NOT NULL, fts_tokens TEXT NOT NULL,
   document TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple',fts_tokens)) STORED
 );
-CREATE TABLE IF NOT EXISTS facts_cold_fts (
-  rowid BIGINT PRIMARY KEY REFERENCES facts(rowid) ON DELETE CASCADE,
-  fact_id TEXT NOT NULL, user_id TEXT NOT NULL, agent_id TEXT NOT NULL, fts_tokens TEXT NOT NULL,
-  document TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple',fts_tokens)) STORED
-);
-CREATE TABLE IF NOT EXISTS facts_anchor_fts (
-  rowid BIGINT PRIMARY KEY REFERENCES facts(rowid) ON DELETE CASCADE, fts_tokens TEXT NOT NULL,
-  document TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple',fts_tokens)) STORED
-);
 CREATE TABLE IF NOT EXISTS raw_turns_fts (
   rowid BIGINT PRIMARY KEY REFERENCES raw_turns(turn_id) ON DELETE CASCADE, fts_tokens TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_facts_fts_document ON facts_fts USING GIN(document);
-CREATE INDEX IF NOT EXISTS idx_facts_cold_fts_document ON facts_cold_fts USING GIN(document);
-CREATE INDEX IF NOT EXISTS idx_facts_anchor_fts_document ON facts_anchor_fts USING GIN(document);
 """
 _FIELDS = {
     "memory_type": "TEXT NOT NULL DEFAULT 'fact' CHECK(memory_type IN ('fact','observation','procedural'))",
@@ -62,7 +51,7 @@ _FIELDS = {
     "valid_from": "DOUBLE PRECISION",
     "expires_at": "DOUBLE PRECISION",
 }
-_FTS_TABLES = ("facts_fts", "facts_cold_fts", "facts_anchor_fts")
+_FTS_TABLES = ("facts_fts",)
 _SAFE_LISTS = re.compile(r"^\s*(?:\d+\s*(?:,\s*\d+\s*)*)?$")
 
 
@@ -135,7 +124,7 @@ class _LedgerConnection:
 
     def execute(self, sql, args=()):
         statement, inserted = _query(sql)
-        vector = re.match(r"INSERT INTO (fact_vectors|fact_anchors)\b", sql)
+        vector = re.match(r"INSERT INTO fact_vectors\b", sql)
         if vector:
             index = 5
             args = (*args[:index], np.frombuffer(args[index], dtype="<f4").tolist(), *args[index+1:])
@@ -269,6 +258,28 @@ class PostgresStore(SQLiteStore):
         self.migrate_chronicle(postgres=True)
         self.migrate_workspace(postgres=True)
         self.migrate_allergy_slots()
+        for col_name, col_def in (
+            ("scope_key", "TEXT NOT NULL DEFAULT 'global'"),
+            ("override_key", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("valid_from", "DOUBLE PRECISION"),
+            ("valid_until", "DOUBLE PRECISION"),
+            ("expires_at", "DOUBLE PRECISION"),
+            ("occurrence_start", "DOUBLE PRECISION"),
+            ("slot_key", "TEXT"),
+            ("slot_value", "TEXT"),
+            ("superseded_by", "BIGINT"),
+            ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("idempotency_key", "TEXT"),
+            ("is_taboo", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_constraint", "INTEGER NOT NULL DEFAULT 0"),
+            ("preference_json", "TEXT"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            self.conn.execute(f"ALTER TABLE raw_turns ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_hash ON raw_turns(user_id,agent_id,session_id,content_hash)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_idem ON raw_turns(user_id,agent_id,idempotency_key)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_turns_slot ON raw_turns(user_id,agent_id,slot_key,status)")
 
         # Vector tier: VectorChord RaBitQ (vchordrq) > pgvectorscale DiskANN > pgvector HNSW
         self.indexed_dimensions = {dim for dim in (self.fallback_embedder.dim, getattr(self.embedder, "dim", None))
@@ -276,7 +287,7 @@ class PostgresStore(SQLiteStore):
         vector_engine = self._vector_engine()
         if vector_engine == "vchordrq":
             options = self._vchord_options()
-            for table in ("fact_vectors", "fact_anchors"):
+            for table in ("fact_vectors",):
                 for dim in sorted(self.indexed_dimensions):
                     self.conn.execute(
                         f"CREATE INDEX IF NOT EXISTS idx_{table}_vchordrq_{dim} ON {table} "
@@ -284,14 +295,14 @@ class PostgresStore(SQLiteStore):
                         f"WITH (options = $${options}$$) WHERE dim={dim}"
                     )
         elif vector_engine == "diskann":
-            for table in ("fact_vectors", "fact_anchors"):
+            for table in ("fact_vectors",):
                 for dim in sorted(self.indexed_dimensions):
                     self.conn.execute(
                         f"CREATE INDEX IF NOT EXISTS idx_{table}_diskann_{dim} ON {table} "
                         f"USING diskann ((vec::vector({dim})) vector_cosine_ops) WHERE dim={dim}"
                     )
         elif vector_engine == "pgvector":
-            for table in ("fact_vectors", "fact_anchors"):
+            for table in ("fact_vectors",):
                 for dim in sorted(self.indexed_dimensions):
                     self.conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_hnsw_{dim} ON {table} "
                                       f"USING hnsw ((vec::vector({dim})) vector_cosine_ops) WHERE dim={dim}")
@@ -381,9 +392,8 @@ class PostgresStore(SQLiteStore):
         if not terms or top_n <= 0:
             return []
         text = " ".join(terms[:128])
-        anchor = table == "facts_anchor_fts"
-        extra = ",a.peer,a.turn_id AS context_anchor_turn_id" if anchor else ""
-        joins = "JOIN fact_anchors a ON a.fact_id=f.id" if anchor else ""
+        extra = ""
+        joins = ""
 
         lexical = self._lexical_engine()
         if lexical == "pg_search":
@@ -424,28 +434,37 @@ class PostgresStore(SQLiteStore):
             if exact or symbols[0].ident_type == "version":
                 return self._search_results([{**row, "bm25_score": -1.0} for row in exact], scope, ids_only)
         where, args = self._eligible(scope, include_superseded, include_cold, filters)
-        tables = ("facts_fts", "facts_cold_fts") if include_cold else ("facts_fts",)
-        hits = [row for table in tables for row in self._lexical(table, query, where, args, top_n)]
+        hits = list(self._lexical("facts_fts", query, where, args, top_n))
         return self._search_results(sorted(hits, key=lambda row: (row["bm25_score"], row["id"]))[:top_n], scope, ids_only)
 
-    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None, top_n=40):
-        """Zero-vector L0 episode fallback: lexical search over ``raw_turns_fts`` on PostgreSQL."""
-        terms = list(dict.fromkeys(tokenize_for_fts(query).split()))
-        terms = [term for term in terms if term not in _FTS_STOP] or terms
+    def search_raw_turns_fts(self, query, *, user_id="default", agent_id="default", session_id=None,
+                             include_superseded=False, top_n=40):
+        """First-class turn-level lexical search over ``raw_turns_fts`` on PostgreSQL."""
+        from agentmem_core.linguistics import stem_features
+        from agentmem_core.storage.sqlite import _TURN_FTS_STOP
+
+        stems = stem_features(query or "")
+        ext = f"{query} {' '.join(stems)}" if stems else (query or "")
+        terms = list(dict.fromkeys(tokenize_for_fts(ext).split()))
+        terms = [term for term in terms if term not in _TURN_FTS_STOP] or terms
         if not terms or top_n <= 0:
             return []
         scope = (user_id, agent_id, session_id)
         where, args = _scope_where(scope, "r.")
+        status_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
         expression = " OR ".join(terms[:64])
         rows = self.conn.execute(
             f"""WITH q AS (SELECT websearch_to_tsquery('simple', ?) AS ts)
-                SELECT r.turn_id, r.session_id, r.role, r.text, r.event_ts, r.ingest_ts,
-                       r.speaker, r.mention_time,
+                SELECT r.turn_id, r.user_id, r.agent_id, r.session_id, r.role, r.text,
+                       r.event_ts, r.ingest_ts, r.speaker, r.mention_time,
+                       r.scope_key, r.override_key, r.status, r.valid_from, r.valid_until,
+                       r.expires_at, r.occurrence_start, r.slot_key, r.slot_value,
+                       r.superseded_by, r.is_taboo, r.is_constraint, r.preference_json,
                        -ts_rank_cd(to_tsvector('simple', f.fts_tokens), q.ts) AS bm25_score
                 FROM raw_turns_fts f
                 JOIN raw_turns r ON r.turn_id = f.rowid
                 CROSS JOIN q
-                WHERE to_tsvector('simple', f.fts_tokens) @@ q.ts AND {where}
+                WHERE to_tsvector('simple', f.fts_tokens) @@ q.ts AND {where} AND {status_sql}
                 ORDER BY bm25_score, r.turn_id LIMIT ?""",
             (expression, *args, top_n),
         ).fetchall()
@@ -519,6 +538,5 @@ class PostgresStore(SQLiteStore):
 
     def search_turn_anchors(self, query, semantic_query, *, user_id="default", agent_id="default", session_id=None,
                             top_n=35, include_cold=False, filters=None):
-        where, args = self._eligible((user_id, agent_id, session_id), True, include_cold, filters)
-        lex = self._lexical("facts_anchor_fts", query, where, args, top_n)
-        return [dict(row) for row in lex], self._vectors("fact_anchors", semantic_query, where, args, top_n)
+        _ = query, semantic_query, user_id, agent_id, session_id, top_n, include_cold, filters
+        return [], []

@@ -7,12 +7,12 @@
 
 | Benchmark | Arm | Split | Seeds | QA Acc (Mean) | Spread (Min–Max) | Turn R@10 | Avg Tokens | P95 ms |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `longmemeval` | `full_context` | `dev` | `[42, 137, 2026]` | **30.83%** | 25.00%–40.00% | 1.01% | 126895.0 | 271.79 |
-| `longmemeval` | `turn_rrf` | `dev` | `[42, 137, 2026]` | **35.83%** | 32.50%–40.00% | 79.17% | 1651.4 | 1.67 |
-| `longmemeval` | `unified` | `dev` | `[42, 137, 2026]` | **30.83%** | 27.50%–35.00% | 72.66% | 2039.2 | 203.62 |
-| `locomo` | `full_context` | `dev` | `[42, 137, 2026]` | **5.00%** | 2.50%–7.50% | 2.86% | 25048.0 | 88.20 |
-| `locomo` | `turn_rrf` | `dev` | `[42, 137, 2026]` | **9.17%** | 6.25%–12.50% | 38.26% | 384.6 | 0.99 |
-| `locomo` | `unified` | `dev` | `[42, 137, 2026]` | **12.92%** | 11.25%–13.75% | 49.87% | 2000.7 | 82.91 |
+| `longmemeval` | `full_context` | `dev` | `[42, 137, 2026]` | **30.83%** | 25.00%–40.00% | 1.01% | 126895.0 | 409.49 |
+| `longmemeval` | `turn_rrf` | `dev` | `[42, 137, 2026]` | **35.83%** | 32.50%–40.00% | 79.17% | 1651.4 | 3.42 |
+| `longmemeval` | `unified` | `dev` | `[42, 137, 2026]` | **39.17%** | 35.00%–42.50% | 80.05% | 1933.9 | 78.71 |
+| `locomo` | `full_context` | `dev` | `[42, 137, 2026]` | **5.00%** | 2.50%–7.50% | 2.86% | 25048.0 | 81.34 |
+| `locomo` | `turn_rrf` | `dev` | `[42, 137, 2026]` | **9.17%** | 6.25%–12.50% | 38.26% | 384.6 | 0.91 |
+| `locomo` | `unified` | `dev` | `[42, 137, 2026]` | **14.58%** | 12.50%–16.25% | 46.19% | 1685.4 | 20.69 |
 
 ## LongMemEval-S — `full_context` (Multi-Seed: `[42, 137, 2026]`)
 
@@ -32,12 +32,12 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `full-context (no memory engine)` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LongMemEval-S (dev, n=40)` |
 | `dataset_sha256` | `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442` |
-| `timestamp_utc` | `2026-11-24T06:18:32Z` |
+| `timestamp_utc` | `2026-11-29T05:19:44Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -45,7 +45,7 @@
 | Turn R@10 | 1.01% | 0.00% | 2.30% | 1.18% | ±2.92% |
 | Turn MRR@10 | 0.0072 | 0.0000 | 0.0173 | 0.0090 | ±0.0224 |
 | Avg Injected Tokens | 126895.0 | 126712.0 | 127093.1 | 191.0 | ±474.5 |
-| P95 Latency (ms) | 271.79 | 269.96 | 274.66 | 2.51 | ±6.25 |
+| P95 Latency (ms) | 409.49 | 292.16 | 500.58 | 106.66 | ±264.97 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
@@ -88,12 +88,12 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `turn-level RRF (BM25 + dense, zero extraction)` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LongMemEval-S (dev, n=40)` |
 | `dataset_sha256` | `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442` |
-| `timestamp_utc` | `2026-11-24T06:18:47Z` |
+| `timestamp_utc` | `2026-11-29T05:20:03Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -101,7 +101,7 @@
 | Turn R@10 | 79.17% | 77.94% | 80.15% | 1.12% | ±2.79% |
 | Turn MRR@10 | 0.7070 | 0.6848 | 0.7472 | 0.0348 | ±0.0866 |
 | Avg Injected Tokens | 1651.4 | 1647.7 | 1658.9 | 6.5 | ±16.1 |
-| P95 Latency (ms) | 1.67 | 1.54 | 1.78 | 0.12 | ±0.30 |
+| P95 Latency (ms) | 3.42 | 3.20 | 3.71 | 0.26 | ±0.65 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
@@ -144,43 +144,43 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `turn-level (primary); session-level supplementary` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LongMemEval-S (dev, n=40)` |
 | `dataset_sha256` | `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442` |
-| `timestamp_utc` | `2026-11-24T06:19:48Z` |
+| `timestamp_utc` | `2026-11-29T05:20:33Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **QA Accuracy** | **30.83%** | 27.50% | 35.00% | 3.82% | ±9.49% |
-| Turn R@10 | 72.66% | 68.24% | 77.21% | 4.49% | ±11.15% |
-| Turn MRR@10 | 0.5601 | 0.4782 | 0.6103 | 0.0716 | ±0.1778 |
-| Avg Injected Tokens | 2039.2 | 2038.0 | 2040.7 | 1.4 | ±3.4 |
-| P95 Latency (ms) | 203.62 | 187.34 | 213.91 | 14.26 | ±35.43 |
+| **QA Accuracy** | **39.17%** | 35.00% | 42.50% | 3.82% | ±9.49% |
+| Turn R@10 | 80.05% | 79.61% | 80.39% | 0.40% | ±1.00% |
+| Turn MRR@10 | 0.7209 | 0.6775 | 0.7574 | 0.0404 | ±0.1004 |
+| Avg Injected Tokens | 1933.9 | 1884.6 | 1962.3 | 42.9 | ±106.5 |
+| P95 Latency (ms) | 78.71 | 62.27 | 90.41 | 14.65 | ±36.41 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
 | Category | N | Mean | Min | Max |
 | :--- | ---: | ---: | ---: | ---: |
-| `single-session-user` | 6 | **86.67%** | 60.00% | 100.00% |
-| `single-session-assistant` | 5 | **58.89%** | 50.00% | 66.67% |
+| `single-session-user` | 6 | **93.33%** | 80.00% | 100.00% |
+| `single-session-assistant` | 5 | **76.67%** | 66.67% | 83.33% |
 | `single-session-preference` | 5 | **0.00%** | 0.00% | 0.00% |
 | `knowledge-update` | 6 | **38.89%** | 33.33% | 50.00% |
-| `temporal-reasoning` | 6 | **28.89%** | 20.00% | 33.33% |
+| `temporal-reasoning` | 6 | **45.56%** | 20.00% | 66.67% |
 | `multi-session` | 6 | **0.00%** | 0.00% | 0.00% |
-| `abstention` | 6 | **0.00%** | 0.00% | 0.00% |
+| `abstention` | 6 | **16.67%** | 16.67% | 16.67% |
 
-### Representative Error Attribution (Seed 42: 26 wrong / 40 total)
+### Representative Error Attribution (Seed 42: 23 wrong / 40 total)
 
 | Failure Bucket | Count | Share of Errors |
 | :--- | ---: | ---: |
 | `extraction_miss` | 0 | 0.00% |
-| `recall_miss` | 1 | 3.85% |
-| `ranking_drop` | 1 | 3.85% |
+| `recall_miss` | 1 | 4.35% |
+| `ranking_drop` | 1 | 4.35% |
 | `assembly_truncation` | 0 | 0.00% |
-| `reasoning_error` | 19 | 73.08% |
-| `judge_noise` | 5 | 19.23% |
+| `reasoning_error` | 18 | 78.26% |
+| `judge_noise` | 3 | 13.04% |
 
 ## LoCoMo — `full_context` (Multi-Seed: `[42, 137, 2026]`)
 
@@ -200,12 +200,12 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `full-context (no memory engine)` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LoCoMo (dev, n=80)` |
 | `dataset_sha256` | `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4` |
-| `timestamp_utc` | `2026-11-24T06:21:36Z` |
+| `timestamp_utc` | `2026-11-29T05:21:05Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -213,7 +213,7 @@
 | Turn R@10 | 2.86% | 0.62% | 4.43% | 1.99% | ±4.93% |
 | Turn MRR@10 | 0.0167 | 0.0132 | 0.0192 | 0.0031 | ±0.0077 |
 | Avg Injected Tokens | 25048.0 | 24784.4 | 25269.4 | 245.2 | ±609.3 |
-| P95 Latency (ms) | 88.20 | 85.08 | 93.17 | 4.35 | ±10.81 |
+| P95 Latency (ms) | 81.34 | 80.03 | 82.02 | 1.14 | ±2.83 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
@@ -254,12 +254,12 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `turn-level RRF (BM25 + dense, zero extraction)` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LoCoMo (dev, n=80)` |
 | `dataset_sha256` | `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4` |
-| `timestamp_utc` | `2026-11-24T06:21:40Z` |
+| `timestamp_utc` | `2026-11-29T05:21:09Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -267,7 +267,7 @@
 | Turn R@10 | 38.26% | 37.81% | 39.06% | 0.70% | ±1.74% |
 | Turn MRR@10 | 0.3139 | 0.2884 | 0.3478 | 0.0306 | ±0.0759 |
 | Avg Injected Tokens | 384.6 | 378.3 | 389.6 | 5.8 | ±14.3 |
-| P95 Latency (ms) | 0.99 | 0.96 | 1.02 | 0.03 | ±0.08 |
+| P95 Latency (ms) | 0.91 | 0.87 | 0.94 | 0.04 | ±0.09 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
@@ -308,38 +308,38 @@
 | `protocol_version` | `1.0.0` |
 | `protocol_sha256` | `e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4` |
 | `granularity` | `turn-level (primary); session-level supplementary` |
-| `commit_hash` | `0aa3ec8-dirty` |
+| `commit_hash` | `4810593-dirty` |
 | `seed` | `42` |
 | `seeds` | `[42, 137, 2026]` |
 | `dataset` | `LoCoMo (dev, n=80)` |
 | `dataset_sha256` | `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4` |
-| `timestamp_utc` | `2026-11-24T06:21:56Z` |
+| `timestamp_utc` | `2026-11-29T05:21:12Z` |
 
 | Metric | Mean | Min | Max | Std | ±95% CI |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **QA Accuracy** | **12.92%** | 11.25% | 13.75% | 1.44% | ±3.59% |
-| Turn R@10 | 49.87% | 46.19% | 54.23% | 4.07% | ±10.10% |
-| Turn MRR@10 | 0.4159 | 0.3746 | 0.4631 | 0.0445 | ±0.1106 |
-| Avg Injected Tokens | 2000.7 | 1994.5 | 2010.2 | 8.4 | ±20.8 |
-| P95 Latency (ms) | 82.91 | 65.06 | 95.66 | 15.92 | ±39.56 |
+| **QA Accuracy** | **14.58%** | 12.50% | 16.25% | 1.91% | ±4.74% |
+| Turn R@10 | 46.19% | 44.88% | 48.68% | 2.15% | ±5.35% |
+| Turn MRR@10 | 0.3968 | 0.3566 | 0.4362 | 0.0398 | ±0.0989 |
+| Avg Injected Tokens | 1685.4 | 1669.5 | 1706.7 | 19.2 | ±47.7 |
+| P95 Latency (ms) | 20.69 | 17.58 | 25.13 | 3.95 | ±9.81 |
 
 ### Per-Category QA Accuracy (Across Seeds)
 
 | Category | N | Mean | Min | Max |
 | :--- | ---: | ---: | ---: | ---: |
 | `1 multi-hop` | 16 | **4.17%** | 0.00% | 6.25% |
-| `2 temporal` | 16 | **25.00%** | 18.75% | 31.25% |
+| `2 temporal` | 16 | **27.08%** | 25.00% | 31.25% |
 | `3 open-domain` | 16 | **6.25%** | 6.25% | 6.25% |
-| `4 single-hop` | 16 | **29.17%** | 18.75% | 37.50% |
-| `5 adversarial` | 16 | **0.00%** | 0.00% | 0.00% |
+| `4 single-hop` | 16 | **33.33%** | 25.00% | 43.75% |
+| `5 adversarial` | 16 | **2.08%** | 0.00% | 6.25% |
 
-### Representative Error Attribution (Seed 42: 69 wrong / 80 total)
+### Representative Error Attribution (Seed 42: 68 wrong / 80 total)
 
 | Failure Bucket | Count | Share of Errors |
 | :--- | ---: | ---: |
-| `extraction_miss` | 2 | 2.90% |
-| `recall_miss` | 12 | 17.39% |
-| `ranking_drop` | 1 | 1.45% |
+| `extraction_miss` | 2 | 2.94% |
+| `recall_miss` | 14 | 20.59% |
+| `ranking_drop` | 0 | 0.00% |
 | `assembly_truncation` | 0 | 0.00% |
-| `reasoning_error` | 50 | 72.46% |
-| `judge_noise` | 4 | 5.80% |
+| `reasoning_error` | 48 | 70.59% |
+| `judge_noise` | 4 | 5.88% |

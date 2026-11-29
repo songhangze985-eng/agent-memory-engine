@@ -227,46 +227,56 @@ class VFSView:
                     all_turns.append(int(tid))
 
         # Snapshot all source notes before superseding them so batch rollback restores 100% losslessly
-        for row in rows:
-            self._ledger._save_snapshot(row, batch_id=batch_id, timestamp=now)
-            self._engine.store.conn.execute(
-                "UPDATE facts SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                (now, row["fact_id"]),
-            )
-            self._engine.store.conn.execute(
-                "UPDATE fact_unified_meta SET updated_at=? WHERE fact_id=?",
-                (now, row["fact_id"]),
-            )
+        with self._engine.store.transaction():
+            for row in rows:
+                self._ledger._save_snapshot(row, batch_id=batch_id, timestamp=now)
+                self._engine.store.conn.execute(
+                    "UPDATE memory_rules SET status='superseded', valid_until=?, vfs_path=NULL, parent_path=NULL, updated_at=? WHERE id=? AND status='active'",
+                    (now, now, row["fact_id"]),
+                )
 
-        guide_fact_id = self._engine.remember(
-            guide_content,
-            memory_type="procedural",
-            source_turn_ids=all_turns,
-            trigger=f"Guide for {norm_dir}",
-            is_constraint=any(r["always_active"] for r in rows),
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            timestamp=now,
-            confidence=max((float(r.get("confidence", 0.8)) for r in verified), default=0.75),
-        )
-        self._ledger.attach(
-            fact_id=guide_fact_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            kind="rule",
-            vfs_path=guide_path,
-            title=guide_title,
-            content=guide_content,
-            index_summary=make_index_summary(guide_title, guide_content, f"{norm_dir.strip('/') or 'root'} 指南（合并 {len(rows)} 条）"),
-            verification_status="verified" if verified else "unverified",
-            salience_tag="core_rule",
-            always_active=any(r["always_active"] for r in rows),
-            source_transcript_ids=all_tids,
-            batch_id=batch_id,
-            timestamp=now,
-        )
-        self._engine.store.commit()
+            guide_row = self._engine.store.insert_rule(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                kind="rule",
+                memory_type="procedural",
+                epistemic_scope="procedural",
+                scope_key=rows[0].get("scope_key", f"user:{user_id}" if user_id else "global"),
+                vfs_path=None,
+                parent_path=None,
+                title=guide_title,
+                plain=guide_content,
+                index_summary=make_index_summary(guide_title, guide_content, f"{norm_dir.strip('/') or 'root'} 指南（合并 {len(rows)} 条）"),
+                trigger_text=f"Guide for {norm_dir}",
+                confidence=max((float(r.get("confidence", 0.8)) for r in verified), default=0.75),
+                verification_status="verified" if verified else "unverified",
+                salience_tag="core_rule",
+                always_active=any(r["always_active"] for r in rows),
+                source_turn_ids=all_turns,
+                source_transcript_ids=all_tids,
+                batch_id=batch_id,
+                timestamp=now,
+                is_constraint=any(r["always_active"] for r in rows),
+            )
+            guide_fact_id = guide_row["id"]
+            self._ledger.attach(
+                fact_id=guide_fact_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                kind="rule",
+                scope_key=rows[0].get("scope_key", f"user:{user_id}" if user_id else "global"),
+                vfs_path=guide_path,
+                title=guide_title,
+                content=guide_content,
+                index_summary=make_index_summary(guide_title, guide_content, f"{norm_dir.strip('/') or 'root'} 指南（合并 {len(rows)} 条）"),
+                verification_status="verified" if verified else "unverified",
+                salience_tag="core_rule",
+                always_active=any(r["always_active"] for r in rows),
+                source_transcript_ids=all_tids,
+                batch_id=batch_id,
+                timestamp=now,
+            )
         before_tokens = sum(estimate_tokens(r["plain"]) for r in rows)
         after_tokens = estimate_tokens(guide_content)
         return {
@@ -308,60 +318,47 @@ class VFSView:
             raise ValueError("rollback requires path, snapshot_id, or batch_id")
 
         restored: list[str] = []
-        for snap in snaps:
-            vpath = snap.get("vfs_path")
-            if vpath:
-                # Deactivate any newer active fact currently holding this vfs_path
-                current = self._ledger.get_active_by_path(vpath, user_id=user_id, agent_id=agent_id)
-                if current and current["fact_id"] != snap["fact_id"]:
-                    self._engine.store.conn.execute(
-                        "UPDATE facts SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                        (now, current["fact_id"]),
-                    )
-                    self._engine.store.conn.execute(
-                        "UPDATE fact_unified_meta SET vfs_path=NULL, parent_path=NULL, updated_at=? WHERE fact_id=?",
-                        (now, current["fact_id"]),
-                    )
-            # Re-activate original fact & restore its unified metadata
-            self._engine.store.conn.execute(
-                "UPDATE facts SET status='active', valid_until=NULL WHERE id=?",
-                (snap["fact_id"],),
-            )
-            parent, norm = normalize_node_path(vpath) if vpath else (None, None)
-            self._engine.store.conn.execute(
-                """UPDATE fact_unified_meta
-                   SET vfs_path=?, parent_path=?, title=?, index_summary=?, verification_status=?,
-                       salience_tag=?, always_active=?, version=?, updated_at=?
-                   WHERE fact_id=?""",
-                (
-                    norm,
-                    parent,
-                    snap["title"],
-                    snap["index_summary"],
-                    snap["verification_status"],
-                    snap["salience_tag"],
-                    int(bool(snap["always_active"])),
-                    int(snap["version"]),
-                    now,
-                    snap["fact_id"],
-                ),
-            )
-            restored.append(norm or snap["fact_id"])
+        with self._engine.store.transaction():
+            for snap in snaps:
+                vpath = snap.get("vfs_path")
+                if vpath:
+                    # Deactivate any newer active rule currently holding this vfs_path
+                    current = self._ledger.get_active_by_path(vpath, user_id=user_id, agent_id=agent_id)
+                    if current and current["fact_id"] != snap["fact_id"]:
+                        self._engine.store.conn.execute(
+                            "UPDATE memory_rules SET status='superseded', valid_until=?, vfs_path=NULL, parent_path=NULL, updated_at=? WHERE id=? AND status='active'",
+                            (now, now, current["fact_id"]),
+                        )
+                parent, norm = normalize_node_path(vpath) if vpath else (None, None)
+                self._engine.store.conn.execute(
+                    """UPDATE memory_rules
+                       SET status='active', valid_until=NULL,
+                           vfs_path=?, parent_path=?, title=?, index_summary=?, verification_status=?,
+                           salience_tag=?, always_active=?, version=?, updated_at=?
+                       WHERE id=?""",
+                    (
+                        norm,
+                        parent,
+                        snap["title"],
+                        snap["index_summary"],
+                        snap["verification_status"],
+                        snap["salience_tag"],
+                        int(bool(snap["always_active"])),
+                        int(snap["version"]),
+                        now,
+                        snap["fact_id"],
+                    ),
+                )
+                restored.append(norm or snap["fact_id"])
 
-        # If rolling back a compaction batch, deactivate any GUIDE.md created in the directory
-        if batch_id and snaps:
-            parents = {normalize_node_path(s["vfs_path"])[0] for s in snaps if s.get("vfs_path")}
-            for pdir in parents:
-                guide = self._ledger.get_active_by_path(f"{pdir}GUIDE.md", user_id=user_id, agent_id=agent_id)
-                if guide:
-                    self._engine.store.conn.execute(
-                        "UPDATE facts SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                        (now, guide["fact_id"]),
-                    )
-                    self._engine.store.conn.execute(
-                        "UPDATE fact_unified_meta SET vfs_path=NULL, parent_path=NULL, updated_at=? WHERE fact_id=?",
-                        (now, guide["fact_id"]),
-                    )
-
-        self._engine.store.commit()
+            # If rolling back a compaction batch, deactivate any GUIDE.md created in the directory
+            if batch_id and snaps:
+                parents = {normalize_node_path(s["vfs_path"])[0] for s in snaps if s.get("vfs_path")}
+                for pdir in parents:
+                    guide = self._ledger.get_active_by_path(f"{pdir}GUIDE.md", user_id=user_id, agent_id=agent_id)
+                    if guide:
+                        self._engine.store.conn.execute(
+                            "UPDATE memory_rules SET status='superseded', valid_until=?, vfs_path=NULL, parent_path=NULL, updated_at=? WHERE id=? AND status='active'",
+                            (now, now, guide["fact_id"]),
+                        )
         return {"restored": restored, "count": len(restored)}

@@ -19,21 +19,24 @@
 >    - Hindsight 预印本最高 LoCoMo 口径：`89.61%`（与 20B 口径不同）。
 >    - 下表当前运行于**本机离线确定性 CI 轨**（`DeterministicReader` + `deterministic-v1`，零外部 API Key），**严禁与上述在线大模型成绩混比**；接入 20B 开源模型或前沿模型 API 后，用同一 [eval/protocol.yaml](eval/protocol.yaml) 一键出同口径榜单。
 
-### 1. 对话场景：步骤 A 冻结协议三臂基线（`dev` 切分，3 seeds `[42, 137, 2026]`）
+### 1. 对话场景：Raw-First 6 表核心 — 步骤 A 冻结协议三臂基线（`dev` 切分，3 seeds `[42, 137, 2026]`）
 
-对比三条臂：① `full_context`（全上下文无记忆）、② `turn_rrf`（纯 turn 级 BM25+稠密 RRF 地板）、③ `unified`（统一单核 `conversational` profile），完整报告见 [eval/results/step_a_3arm_dev_baseline.md](eval/results/step_a_3arm_dev_baseline.md)：
+对比三条臂：① `full_context`（全上下文无记忆）、② `turn_rrf`（纯 turn 级 BM25+稠密 RRF 地板）、③ `unified`（Raw-First 6 表统一单核 `conversational` profile），完整报告见 [eval/results/step_a_3arm_dev_baseline.md](eval/results/step_a_3arm_dev_baseline.md)：
 
 | 基准 (`split=dev`) | 对照臂 | Seeds | 离线 QA 均值 | Seed 区间 (Min–Max) | Turn R@10 | 平均注入 Token | P95 延迟 |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `LongMemEval-S` (n=40/seed) | `full_context` | `[42,137,2026]` | **30.83%** | 25.00%–40.00% | 1.01% | 126,895.0 | 271.79 ms |
-| `LongMemEval-S` (n=40/seed) | `turn_rrf`（地板） | `[42,137,2026]` | **35.83%** | 32.50%–40.00% | **79.17%** | 1,651.4 | 1.67 ms |
-| `LongMemEval-S` (n=40/seed) | `unified` | `[42,137,2026]` | **30.83%** | 27.50%–35.00% | 72.66% | 2,039.2 | 203.62 ms |
-| `LoCoMo` (n=80/seed) | `full_context` | `[42,137,2026]` | **5.00%** | 2.50%–7.50% | 2.86% | 25,048.0 | 88.20 ms |
-| `LoCoMo` (n=80/seed) | `turn_rrf`（地板） | `[42,137,2026]` | **9.17%** | 6.25%–12.50% | 38.26% | 384.6 | 0.99 ms |
-| `LoCoMo` (n=80/seed) | `unified` | `[42,137,2026]` | **12.92%** | 11.25%–13.75% | **49.87%** | 2,000.7 | 82.91 ms |
+| `LongMemEval-S` (n=40/seed) | `full_context` | `[42,137,2026]` | **30.83%** | 25.00%–40.00% | 1.01% | 126,895.0 | 409.49 ms |
+| `LongMemEval-S` (n=40/seed) | `turn_rrf`（地板） | `[42,137,2026]` | **35.83%** | 32.50%–40.00% | 79.17% | 1,651.4 | 3.42 ms |
+| `LongMemEval-S` (n=40/seed) | **`unified` (Raw-First 6 表)** | `[42,137,2026]` | **39.17%** *(+8.34pp)* | 35.00%–42.50% | **80.05%** *(+7.39pp)* | 1,933.9 | **78.71 ms** *(-61%)* |
+| `LoCoMo` (n=80/seed) | `full_context` | `[42,137,2026]` | **5.00%** | 2.50%–7.50% | 2.86% | 25,048.0 | 81.34 ms |
+| `LoCoMo` (n=80/seed) | `turn_rrf`（地板） | `[42,137,2026]` | **9.17%** | 6.25%–12.50% | 38.26% | 384.6 | 0.91 ms |
+| `LoCoMo` (n=80/seed) | **`unified` (Raw-First 6 表)** | `[42,137,2026]` | **14.58%** *(+1.66pp)* | 12.50%–16.25% | **46.19%** | 1,685.4 | **20.69 ms** *(-75%)* |
 
-- **6 桶归因结论**：`unified` 在 LongMemEval-S `dev` 上 `extraction_miss = 0.00%`、`assembly_truncation = 0.00%`，`73.08%` 的错题来自离线 `DeterministicReader` 推理能力不足（`reasoning_error`），`19.23%` 来自离线字符串裁判噪声（`judge_noise`）；在 LoCoMo 上 `unified` 的 Turn R@10 显著领先 `turn_rrf` 地板 `+11.61 pp`，而在 LongMemEval-S 助理长回复子桶上 `turn_rrf` 的原始轮次直出仍有优势（已定位为步骤 B 接入真实 LLM 后的首要检索优化项）。
-- **M0 → M5 历史消融演进**（已裁剪双极渐近环与 recency 平局默认项）：详见 [eval/results/m5_ablation_report.md](eval/results/m5_ablation_report.md) 与 [eval/results/m5_unified_pruned_report.md](eval/results/m5_unified_pruned_report.md)。
+- **Raw-First 500 题本地全量缓存基准**（`LongMemEval-S` 100q + `LoCoMo` 200q + `MemBench` 200q，`seed=42`，`--consolidate`，详见 [eval/results/raw_first_500q_report.md](eval/results/raw_first_500q_report.md)）：
+  - `LongMemEval-S` (100q)：离线 QA **`37.00%`**（较改造前 `31.00%` 提升 `+6.00 pp`）、Turn R@10 **`74.59%`**、MRR **`0.5874`**（改造前 `0.4893`），`extraction_miss = 0.00%`、`assembly_truncation = 0.00%`。
+  - `LoCoMo` (200q)：离线 QA **`9.50%`**、Turn R@10 **`51.88%`**、MRR **`0.4571`**。
+  - `MemBench` (200q)：离线 MCQ QA **`54.00%`**（改造前 `53.00%`）、Turn R@10 **`75.86%`**、MRR **`0.6944`**。
+- **写入层 Raw-First 瘦身实测**：1,000 条对话写入耗时从 `10.441 s` 降至 **`0.678 s`**（**`15.4×` 提速**，`1,474.3 turns/s`，`0.678 ms/turn`），热路径 `.jsonl.gz` 写入数为 `0`（改由 `archive_cold()` 按需冷归档）；SQLite 核心表从 `27` 张收口至 **精确 6 张核心表**，物理删除 9 个历史遗留模块（`notebook.py`、`prompts/notebook_layout.txt`、`anchors.py`、`distance.py`、`zaxis.py`、`timeline.py`、`vfs/store.py`、`vfs/engine.py`、`vfs/index.py`）。
 
 ### 2. Coding 场景：步骤 C 经验复用、陈旧防误导与误注入评测（G2）
 
@@ -43,25 +46,26 @@
 | :--- | ---: | ---: | :--- |
 | 任务 B 成功率（30 对） | 60.00% | **100.00%** | **`+40.00 pp`**（三类坑均 100%） |
 | 平均步数 / 任务 | 4.40 | **1.00** | **`-77.3%`** |
-| 平均 Token / 任务 | 2,391.7 | **648.7** | **`-72.9%`** |
+| 平均 Token / 任务 | 2,391.7 | **605.7** | **`-74.7%`** |
 | 经验自动捕获与修复召回率 | — | **100.00%** (30/30) | C2 自动抽取 + C3 召回 |
 | 无关任务误注入率（10 干扰项） | — | **0.00%** (0/10) | 判据 `<= 5%` |
 | 代码/版本漂移检测率（10 陷阱） | — | **100.00%** (10/10) | C1 锚点自动标 `stale` |
 | 陈旧规则误导率（10 陷阱） | — | **0.00%** (0/10) | `stale_policy=exclude` 零误导 |
-| Ambient 路径延迟 / LLM 调用 | — | **P95 3.879 ms / 0 LLM** | 满足 G4 硬约束 |
+| Ambient 路径延迟 / LLM 调用 | — | **P95 3.206 ms / 0 LLM** | 满足 G4 硬约束 |
 
 ### 3. 性能、混合场景与回归门禁（G3 / G4 / 步骤 D）
 
 | 验证项 | 规模与内容 | 实测结果 | 证据报告 / 测试 |
 | :--- | :--- | :--- | :--- |
-| **C3 Ambient 压测 (G4)** | 1,000 条事实/规则/锚点 × 240 次混合查询（挂毒丸 LLM） | **0 LLM 调用** · **P50 2.87 ms / P95 4.892 ms / P99 5.42 ms** · 锚点召回 100% · 陈旧泄漏 0% · 误注入 0% | [c3_ambient_perf_report.md](eval/results/c3_ambient_perf_report.md) |
+| **Raw-First 写入吞吐** | 1,000 条对话（含标识符/8 类版本/实体键/统一 FTS5/向量） | **`0.678 s`**（`1,474.3 turns/s`，`0.678 ms/turn`，较改造前 `10.441 s` **15.4× 提速**）· 精确 **6 表** | [test_raw_first_6tables.py](tests/test_raw_first_6tables.py) |
+| **C3 Ambient 压测 (G4)** | 1,000 条规则/锚点 × 240 次混合查询（挂毒丸 LLM） | **0 LLM 调用** · **P50 2.329 ms / P95 5.516 ms / P99 5.898 ms** · 锚点召回 100% · 陈旧泄漏 0% · 误注入 0% | [c3_ambient_perf_report.md](eval/results/c3_ambient_perf_report.md) |
 | **步骤 D 混合场景 (RealMem)** | 2 项目多会话演进：跨对话/coding 用户偏好共享、项目规则覆盖用户偏好、跨仓库隔离、中期升级陈旧剔除、双 profile 并行挂载 | **8/8 PASS (100%)** | [step_d_hybrid_realmem_report.md](eval/results/step_d_hybrid_realmem_report.md) |
-| **G3 架构通用契约** | AST + 正则扫描 `agentmem_core/core/` 零 `if profile == ...`；单表双 profile 契约；`/v1/*` & `/v2/vfs/*` 零独立表真转发 | **PASS**（核心 0 分支） | [test_universal_profiles_and_scopes.py](tests/test_universal_profiles_and_scopes.py) |
-| **自建专项门禁** | 精确标识符 120 题 + 版本号 80 题 + 日历 60 题 + 抗压长程 | **PASS / FAIL 门禁（100% PASS，不计综合分）** | `python3 -m eval.gates.run_gates` |
+| **G3 架构通用契约** | AST + 正则扫描 `agentmem_core/core/` 零 `if profile == ...`；精确 6 表双 profile 契约；`/v1/*` & `/v2/vfs/*` 零独立表真转发 | **PASS**（核心 0 分支，6 张核心表） | [test_universal_profiles_and_scopes.py](tests/test_universal_profiles_and_scopes.py) |
+| **自建专项门禁** | 精确标识符 120 题 + 版本号 80 题 + 日历 60 题 + 抗压长程 (100K) | **4/4 PASS（不计综合分，`stress_avg_tokens=100.08`）** | `python3 -m eval.gates.run_gates` |
 
 ---
 
-## 二、架构总览：一个通用核心 + 声明式 Profiles + 通用宿主
+## 二、架构总览：Raw-First 6 表通用核心 + 声明式 Profiles + 通用宿主
 
 ```mermaid
 flowchart TB
@@ -69,24 +73,29 @@ flowchart TB
 
   Profiles["声明式 Profile 配置（零核心分支）· profiles/*.yaml<br/>conversational.yaml · coding.yaml · hybrid.yaml · 自定义 YAML/JSON<br/>ScopeChain：session > repo > project > user > global"]
 
-  subgraph Core["UnifiedMemoryEngine 单一通用核心（agentmem_core/core/）"]
-    Ingest["1. 写入与信号抽取 · ingest.py + signals.py + supersede.py<br/>• 对话轨道 ingest_turn()：无门控 · 幂等 · 槽位 supersede<br/>• 规则轨道 ingest_rule()：三问门控 · 乐观锁(409) · 代码锚点<br/>• 信号轨道 ingest_event()：fail→pass / 用户纠正 / 文件漂移 + G4 写入上限"]
+  subgraph Core["UnifiedMemoryEngine Raw-First 通用单核（agentmem_core/core/）"]
+    Ingest["1. Raw-First 写入与信号抽取 · ingest.py + signals.py + supersede.py<br/>• 对话轨道 ingest_turn()：原话直落（0 LLM，<1ms/turn）· O(1) 幂等/哈希去重 · 槽位 supersede<br/>• 规则轨道 ingest_rule()：三问门控 · 乐观锁(409) · 内联快照回滚 · C1 代码锚点<br/>• 信号轨道 ingest_event()：fail→pass / 用户纠正 / 文件漂移 + G4 写入上限"]
 
-    subgraph Storage["2. 收口单一真相源 · SQLite WAL + LanceDB (默认) / PostgreSQL 16+ (唯一扩展档)"]
-      L0[("L0 原始日志 · episodes.py<br/>.jsonl.gz 分块冷存（0 向量）<br/>+ turn 级 FTS5 兜底")]
-      Facts[("统一双时态事实账本 · facts.py + code_anchors.py<br/>单 facts 表 + fact_unified_meta(scope_key, staleness) + fact_code_anchors<br/>kind ∈ {world, experience, preference, belief, rule}")]
+    subgraph Storage["2. 极简 6 表单一存储核心 · storage/raw_first.py（27 表 → 6 表）"]
+      T1[("1. raw_turns<br/>原话直存 + 槽位 supersede<br/>archive_cold() 按需冷归档")]
+      T2[("2. memory_rules<br/>规则 / 反思 belief<br/>+ 内联 status='snapshot' 回滚")]
+      T3[("3. memory_fts & 4. memory_vectors<br/>统一 FTS5 词法索引 + 统一向量索引<br/>同时覆盖 raw_turns 与 memory_rules")]
+      T4[("5. exact_identifiers & 6. fact_code_anchors<br/>精确代码符号 / 8 类版本精度 / 实体键<br/>+ C1 代码锚点陈旧检测")]
     end
 
-    Hot["3a. Ambient 热路径（G4：0 LLM，P95 < 5ms）· ambient.py<br/>代码锚点 O(log N) + 精确标识/版本 + FTS5 + ScopeChain 覆盖 + stale 剔除"]
-    Deep["3b. Question 深度路径（G4：≤2 LLM）· plan.py + recall.py + assemble.py + answer.py<br/>QueryPlan(as_of/时间窗) + 四路召回 + 图枚举覆盖打包 + 确定性计算 + 核验作答"]
+    Hot["3a. Ambient 热路径（G4：0 LLM，P95 ~5.5ms）· ambient.py<br/>代码锚点 O(log N) + 精确标识/版本 + 统一 FTS5 + ScopeChain 覆盖 + stale 剔除"]
+    Deep["3b. Question 深度路径（G4：≤2 LLM）· plan.py + recall.py + assemble.py + answer.py<br/>raw_turns 一等混合 RRF + 规则/belief 融合 + 图枚举覆盖打包 + 确定性计算 + 核验作答"]
     Views["4. 派生视图与整理 · views/ + dreaming.py<br/>VFSView(目录大纲/GUIDE 合并/回滚) · ProfileView · 反思 belief 做梦"]
 
-    Ingest --> L0
-    Ingest --> Facts
-    Facts --> Views
-    Facts --> Hot
-    Facts --> Deep
-    L0 --> Deep
+    Ingest --> T1
+    Ingest --> T2
+    T1 --> T3
+    T2 --> T3
+    T1 --> T4
+    T2 --> T4
+    Storage --> Views
+    Storage --> Hot
+    Storage --> Deep
   end
 
   Contrib["非核心外挂扩展 · agentmem_core/contrib/<br/>QdrantL2Index · S3TranscriptStore"]

@@ -10,7 +10,7 @@ from eval.evidence_ablation import Question, Turn, measure_pair
 from eval.metrics import mean, print_retrieval_reports, retrieval_report
 from eval.paired import LABELS, TOP_K, TOKEN_BUDGET, add_backend_argument, cli_backend, evaluate_pair, make_engine
 from eval.stress_corpus import stress_dialogue
-from agentmem_core.distance import consolidation_count, compute_bipolar_radius, is_noise
+from agentmem_core.lifecycle import BELT, is_noise
 from agentmem_core.llm import build_llm_from_env
 
 
@@ -38,11 +38,8 @@ def run(sample=20, seed=42, mode="mock", backend="hashed"):
                 row = {"id": question.id, "category": question.category, "unanswerable": question.unanswerable,
                        "evidence": sorted(question.evidence), **measure_pair(engine, question, pair, raw_ids, previous)}
                 previous = row["bipolar"]["prefix_version"]
-                circle = pair.retrieved["poison_circle"]
-                if circle and not question.unanswerable:
-                    maximum = max((consolidation_count(f) for f in pair.candidates if not is_noise(f)), default=1)
-                    belt = {f["id"] for f in pair.candidates if
-                            circle["radius_r"] < compute_bipolar_radius(f, maximum) < circle["radius_out"]}
+                if not question.unanswerable:
+                    belt = {f["id"] for f in pair.candidates if f.get("zone") == BELT or is_noise(f)}
                     full = [item for item in pair.context["items"] if item["kind"] == "fact"]
                     for label, subset in (("bipolar", full), ("rrf", pair.baseline)):
                         row[label]["belt_compression"] = (1 - len(belt & {f["id"] for f in subset}) / len(belt)) if belt else None

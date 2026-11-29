@@ -19,32 +19,22 @@ def run_consolidation(
     force: bool = False,
     timestamp: float | None = None,
 ) -> dict:
-    """Run core consolidation + M4 evidence-backed belief dreaming into unified ``kind='belief'`` facts."""
+    """Run Raw-First M4 evidence-backed belief dreaming directly into ``memory_rules``."""
     now = engine._now() if timestamp is None else float(timestamp)
-    result = engine.consolidate(
-        user_id=user_id,
-        agent_id=agent_id,
-        min_new_facts=min_new_facts,
-        force=force,
-        timestamp=now,
-    )
-    obs_ids = list(result.get("observation_ids") or ())
-    if obs_ids:
-        rows = engine.store.facts_by_ids(obs_ids, scope=(user_id, agent_id, None))
-        for row in rows:
-            ledger.attach(
-                fact_id=row["id"],
-                user_id=user_id,
-                agent_id=agent_id,
-                kind="belief",
-                title="",
-                content=row["plain"],
-                verification_status="verified",
-                salience_tag="normal",
-                always_active=False,
-                timestamp=now,
-            )
-        engine.store.commit()
+    if not force and min_new_facts > 0:
+        row = engine.store.conn.execute(
+            "SELECT count(*) AS cnt FROM raw_turns WHERE user_id=? AND agent_id=? AND status='active' AND role!='system'",
+            (user_id, agent_id),
+        ).fetchone()
+        active_cnt = int(row["cnt"]) if row else 0
+        if active_cnt < min_new_facts:
+            return {
+                "skipped": True,
+                "observation_ids": [],
+                "belief_ids": [],
+                "belief_mode": "skipped",
+                "belief_count": 0,
+            }
 
     dream_res = dream_beliefs(
         engine,
@@ -54,7 +44,8 @@ def run_consolidation(
         timestamp=now,
     )
     return {
-        **result,
+        "skipped": False,
+        "observation_ids": [],
         "belief_ids": dream_res["belief_ids"],
         "belief_mode": dream_res["mode"],
         "belief_count": dream_res["count"],

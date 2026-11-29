@@ -1,0 +1,1320 @@
+"""Consolidated 6-table Raw-First storage engine (SQLite + LanceDB + PostgreSQL).
+
+Schema (EXACTLY 6 core tables):
+  1. raw_turns         — verbatim conversational log + lightweight slot supersede & metadata
+  2. memory_rules      — high-signal procedural rules, distilled beliefs/observations & inline rollback snapshots
+  3. memory_fts        — single unified FTS5 lexical index covering both raw_turns and memory_rules
+  4. memory_vectors    — single unified vector index covering both raw_turns and memory_rules
+  5. exact_identifiers — deterministic exact code symbols, 8-type versions & entity keys
+  6. fact_code_anchors — C1 fact-to-code anchors for drift/staleness detection
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+import numpy as np
+
+from agentmem_core.chrono import resolve_temporal_spans
+from agentmem_core.identifiers import extract_identifiers
+from agentmem_core.linguistics import index_text, stem_features
+from agentmem_core.textutil import (
+    estimate_tokens,
+    step_ids_in,
+    strip_step_tags,
+    tokenize_for_fts,
+)
+from agentmem_core.vector import HashedTfidfEmbedder
+
+FTS_TOKENIZER = "unicode61 tokenchars '._-/@#+:'"
+_TURN_FTS_STOP = frozenset(
+    "a an the is are was were be been being have has had do does did will would could should "
+    "to of in for on with at by from it its this that these those "
+    "i me my we us our you your he him his she her they them their "
+    "what which who whom whose".split()
+)
+_GENERIC_SPEAKERS = frozenset({"user", "assistant", "system", "agent", "tool", ""})
+
+_SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS raw_turns (
+    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'default',
+    agent_id TEXT NOT NULL DEFAULT 'default',
+    session_id TEXT NOT NULL DEFAULT 'default',
+    role TEXT NOT NULL DEFAULT 'user',
+    speaker TEXT,
+    text TEXT NOT NULL,
+    step_tag INTEGER,
+    event_ts REAL NOT NULL,
+    ingest_ts REAL NOT NULL,
+    mention_time REAL,
+    occurrence_start REAL,
+    token_count INTEGER NOT NULL DEFAULT 0,
+    scope_key TEXT NOT NULL DEFAULT 'global',
+    override_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    valid_from REAL,
+    valid_until REAL,
+    expires_at REAL,
+    slot_key TEXT,
+    slot_value TEXT,
+    superseded_by INTEGER,
+    content_hash TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT,
+    is_taboo INTEGER NOT NULL DEFAULT 0,
+    is_constraint INTEGER NOT NULL DEFAULT 0,
+    preference_json TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_rt_scope_session ON raw_turns(user_id, agent_id, session_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_rt_event_ts ON raw_turns(user_id, agent_id, event_ts);
+CREATE INDEX IF NOT EXISTS idx_rt_hash ON raw_turns(user_id, agent_id, session_id, content_hash);
+CREATE INDEX IF NOT EXISTS idx_rt_idem ON raw_turns(user_id, agent_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_rt_slot ON raw_turns(user_id, agent_id, slot_key, status);
+
+CREATE TABLE IF NOT EXISTS memory_rules (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default',
+    agent_id TEXT NOT NULL DEFAULT 'default',
+    session_id TEXT NOT NULL DEFAULT 'default',
+    kind TEXT NOT NULL DEFAULT 'rule',
+    memory_type TEXT NOT NULL DEFAULT 'procedural',
+    epistemic_scope TEXT NOT NULL DEFAULT 'procedural',
+    scope_key TEXT NOT NULL DEFAULT 'global',
+    override_key TEXT NOT NULL DEFAULT '',
+    vfs_path TEXT,
+    parent_path TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    plain TEXT NOT NULL DEFAULT '',
+    index_summary TEXT NOT NULL DEFAULT '',
+    trigger_text TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.85,
+    verification_status TEXT NOT NULL DEFAULT 'verified',
+    salience_tag TEXT NOT NULL DEFAULT 'core_rule',
+    always_active INTEGER NOT NULL DEFAULT 0,
+    staleness_status TEXT NOT NULL DEFAULT 'fresh',
+    stale_reason TEXT NOT NULL DEFAULT '',
+    stale_detected_at REAL,
+    version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    batch_id TEXT,
+    snapshot_of TEXT,
+    source_turn_ids TEXT NOT NULL DEFAULT '[]',
+    derived_from_ids TEXT NOT NULL DEFAULT '[]',
+    source_transcript_ids TEXT NOT NULL DEFAULT '[]',
+    event_time_start REAL NOT NULL DEFAULT 0,
+    ingest_time REAL NOT NULL DEFAULT 0,
+    mention_time REAL NOT NULL DEFAULT 0,
+    valid_from REAL,
+    valid_until REAL,
+    expires_at REAL,
+    occurrence_start REAL,
+    occurrence_end REAL,
+    is_constraint INTEGER NOT NULL DEFAULT 0,
+    is_stale INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mr_scope_status ON memory_rules(user_id, agent_id, status);
+CREATE INDEX IF NOT EXISTS idx_mr_scope_path ON memory_rules(user_id, agent_id, vfs_path);
+CREATE INDEX IF NOT EXISTS idx_mr_scope_parent ON memory_rules(user_id, agent_id, parent_path);
+CREATE INDEX IF NOT EXISTS idx_mr_scope_key ON memory_rules(user_id, agent_id, scope_key);
+CREATE INDEX IF NOT EXISTS idx_mr_preload ON memory_rules(user_id, agent_id, status, always_active);
+CREATE INDEX IF NOT EXISTS idx_mr_stale ON memory_rules(user_id, agent_id, staleness_status);
+CREATE INDEX IF NOT EXISTS idx_mr_batch ON memory_rules(user_id, agent_id, batch_id);
+CREATE INDEX IF NOT EXISTS idx_mr_snap_of ON memory_rules(user_id, agent_id, snapshot_of);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    doc_id UNINDEXED,
+    doc_type UNINDEXED,
+    user_id UNINDEXED,
+    agent_id UNINDEXED,
+    fts_tokens,
+    tokenize="__FTS_TOKENIZER__"
+);
+
+CREATE TABLE IF NOT EXISTS memory_vectors (
+    doc_id TEXT PRIMARY KEY,
+    doc_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT 'default',
+    scope_key TEXT NOT NULL DEFAULT 'global',
+    occurrence_start REAL,
+    dim INTEGER NOT NULL,
+    vec BLOB NOT NULL,
+    model_name TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mv_scope ON memory_vectors(user_id, agent_id, doc_type, session_id);
+
+CREATE TABLE IF NOT EXISTS exact_identifiers (
+    memory_id TEXT NOT NULL,
+    ident TEXT NOT NULL,
+    ident_norm TEXT NOT NULL,
+    ident_type TEXT NOT NULL,
+    UNIQUE(memory_id, ident_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_ei_norm ON exact_identifiers(ident_norm);
+CREATE INDEX IF NOT EXISTS idx_ei_mem ON exact_identifiers(memory_id);
+
+CREATE TABLE IF NOT EXISTS fact_code_anchors (
+    anchor_id TEXT PRIMARY KEY,
+    fact_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL DEFAULT 'global',
+    anchor_type TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    symbol_name TEXT NOT NULL DEFAULT '',
+    line_start INTEGER,
+    line_end INTEGER,
+    content_hash TEXT NOT NULL DEFAULT '',
+    version_spec TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'fresh',
+    created_at DOUBLE PRECISION NOT NULL,
+    verified_at DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fca_fact ON fact_code_anchors(fact_id);
+CREATE INDEX IF NOT EXISTS idx_fca_file ON fact_code_anchors(user_id, agent_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_fca_symbol ON fact_code_anchors(user_id, agent_id, symbol_name);
+""".replace("__FTS_TOKENIZER__", FTS_TOKENIZER)
+
+
+def _scope_sql(user_id: str, agent_id: str, session_id: str | None, prefix: str = "") -> tuple[str, tuple]:
+    if session_id is not None:
+        return f"{prefix}user_id=? AND {prefix}agent_id=? AND {prefix}session_id=?", (user_id, agent_id, session_id)
+    return f"{prefix}user_id=? AND {prefix}agent_id=?", (user_id, agent_id)
+
+
+def _decode_json_list(val: Any) -> list:
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str) and val:
+        try:
+            out = json.loads(val)
+            return out if isinstance(out, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _hydrate_rule(row: sqlite3.Row | dict) -> dict[str, Any]:
+    d = dict(row)
+    turns = [int(t) for t in _decode_json_list(d.get("source_turn_ids"))]
+    derived = _decode_json_list(d.get("derived_from_ids"))
+    tids = _decode_json_list(d.get("source_transcript_ids"))
+    d["fact_id"] = d["id"]
+    d["text"] = d.get("plain") or ""
+    d["always_active"] = bool(d.get("always_active"))
+    d["is_constraint"] = bool(d.get("is_constraint"))
+    d["is_stale"] = bool(d.get("is_stale")) or d.get("staleness_status") == "stale"
+    d["source_turn_ids"] = turns
+    d["derived_from_ids"] = derived
+    d["source_transcript_ids"] = tids
+    d.setdefault("source_step_ids", [])
+    d.setdefault("tool_call_ids", [])
+    d.setdefault("zkeys", [])
+    d.setdefault("entity_z_keys", [])
+    d.setdefault("category_z_keys", [])
+    d["event_time"] = float(d.get("event_time_start") or 0.0)
+    d["updated_at"] = float(d.get("updated_at") or d.get("ingest_time") or 0.0)
+    d.setdefault("role", "system" if d.get("kind") == "rule" else "assistant")
+    d.setdefault("speaker", d["role"])
+    d.setdefault("revision", int(d.get("version") or 1))
+    d.setdefault("is_taboo", d.get("salience_tag") == "taboo")
+    d.setdefault("explicit_preference", None)
+    d.setdefault("zone", "INNER")
+    return d
+
+
+class RawFirstStore:
+    """Consolidated 6-table Raw-First SQLite (+ optional LanceDB vector sidecar) store."""
+
+    CORE_TABLES = frozenset({
+        "raw_turns",
+        "memory_rules",
+        "memory_fts",
+        "memory_vectors",
+        "exact_identifiers",
+        "fact_code_anchors",
+    })
+
+    def __init__(self, path: str | Path = ":memory:", *, embedder=None, lance_dir: str | Path | None = None):
+        self.path = str(path)
+        self.embedder = embedder if hasattr(embedder, "encode") and hasattr(embedder, "model_name") else HashedTfidfEmbedder()
+        self.fallback_embedder = HashedTfidfEmbedder()
+        self.lance_dir = Path(lance_dir) if lance_dir is not None else None
+        self._lance_db = None
+        self._write_depth = 0
+        self._vec_version = 0
+        # In-memory incremental vector cache keyed by (user_id, agent_id, doc_type, model_name)
+        self._vec_mem: dict[tuple[str, str, str, str], dict[str, tuple[str, str, float | None, np.ndarray]]] = {}
+        self._vec_loaded: set[tuple[str, str, str, str]] = set()
+        self._mat_cache: dict[
+            tuple[str, str, str, str | None, str],
+            tuple[int, list[str], dict[str, str], dict[str, float | None], np.ndarray],
+        ] = {}
+
+        self.conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        try:
+            self.conn.executescript(
+                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; "
+                "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;" + _SQLITE_SCHEMA
+            )
+            self.conn.commit()
+        except BaseException:
+            self.conn.close()
+            raise
+
+    # ---- Transaction & lifecycle helpers ----
+
+    @contextmanager
+    def transaction(self):
+        self._write_depth += 1
+        try:
+            if self.conn.in_transaction:
+                self.conn.execute("SAVEPOINT rf_write")
+                try:
+                    yield
+                except BaseException:
+                    self.conn.execute("ROLLBACK TO rf_write")
+                    raise
+                finally:
+                    self.conn.execute("RELEASE rf_write")
+            else:
+                with self.conn:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    yield
+        finally:
+            self._write_depth -= 1
+
+    @contextmanager
+    def read_snapshot(self):
+        yield
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def table_names(self) -> list[str]:
+        rows = self.conn.execute(
+            """SELECT name FROM sqlite_master
+               WHERE type='table'
+                 AND name NOT LIKE 'sqlite_%'
+                 AND name NOT LIKE 'memory_fts_%'
+               ORDER BY name"""
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def health_check(self) -> dict[str, Any]:
+        ok = self.conn.execute("SELECT 1").fetchone()[0] == 1
+        return {
+            "ok": ok,
+            "backend": "sqlite+lancedb" if self.lance_dir is not None else "sqlite",
+            "schema": "raw-first-6-tables",
+            "tables": self.table_names(),
+            "vector": "lancedb" if self.lance_dir is not None else "numpy",
+            "journal_mode": self.conn.execute("PRAGMA journal_mode").fetchone()[0],
+        }
+
+    # ---- Table 1: raw_turns ----
+
+    def append_turn(
+        self,
+        text: str,
+        timestamp=None,
+        *,
+        event_ts=None,
+        ingest_ts=None,
+        scope=("default", "default", "default"),
+        role="user",
+        user_id=None,
+        agent_id=None,
+        session_id=None,
+        extraction_state="done",
+        speaker=None,
+        mention_time=None,
+    ) -> int:
+        _ = extraction_state
+        eff_scope = tuple(d if o is None else o for d, o in zip(scope, (user_id, agent_id, session_id)))
+        stamp = time.time() if timestamp is None else float(timestamp)
+        eff_mention = mention_time if mention_time is not None else (event_ts if event_ts is not None else stamp)
+        sp = speaker.strip() if (speaker and speaker.strip().casefold() not in _GENERIC_SPEAKERS) else None
+        clean = strip_step_tags(text or "")
+        spans = resolve_temporal_spans(clean, eff_mention) if (clean and eff_mention is not None) else ()
+        fts_src = index_text(clean, sp, spans) if clean else (text or "")
+        with self.transaction():
+            return self.append_raw_turn(
+                text or "",
+                stamp,
+                event_ts=event_ts,
+                ingest_ts=ingest_ts,
+                scope=eff_scope,
+                role=role,
+                speaker=speaker,
+                mention_time=eff_mention,
+                scope_key=f"user:{eff_scope[0]}" if eff_scope[0] else "global",
+                fts_source=fts_src,
+            )
+
+    def append_raw_turn(
+        self,
+        text: str,
+        timestamp=None,
+        *,
+        event_ts=None,
+        ingest_ts=None,
+        scope=("default", "default", "default"),
+        role="user",
+        speaker=None,
+        mention_time=None,
+        scope_key="global",
+        override_key="",
+        valid_from=None,
+        expires_at=None,
+        occurrence_start=None,
+        slot_key=None,
+        slot_value=None,
+        content_hash_val="",
+        idempotency_key=None,
+        is_taboo_flag=0,
+        is_constraint_flag=0,
+        preference_json=None,
+        metadata_json="{}",
+        fts_source=None,
+    ) -> int:
+        stamp = time.time() if timestamp is None else float(timestamp)
+        steps = step_ids_in(text)
+        tokens = estimate_tokens(text)
+        eff_event = stamp if event_ts is None else float(event_ts)
+        eff_ingest = stamp if ingest_ts is None else float(ingest_ts)
+        eff_mention = eff_event if mention_time is None else float(mention_time)
+        cursor = self.conn.execute(
+            """INSERT INTO raw_turns(
+                   user_id, agent_id, session_id, role, speaker, text, step_tag,
+                   event_ts, ingest_ts, mention_time, occurrence_start, token_count,
+                   scope_key, override_key, status, valid_from, valid_until, expires_at,
+                   slot_key, slot_value, superseded_by, content_hash, idempotency_key,
+                   is_taboo, is_constraint, preference_json, metadata_json
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,NULL,?,?,?,NULL,?,?,?,?,?,?)""",
+            (
+                scope[0],
+                scope[1],
+                scope[2],
+                role,
+                speaker,
+                text,
+                steps[0] if steps else None,
+                eff_event,
+                eff_ingest,
+                eff_mention,
+                occurrence_start,
+                tokens,
+                scope_key,
+                override_key,
+                valid_from,
+                expires_at,
+                slot_key,
+                slot_value,
+                content_hash_val,
+                idempotency_key,
+                int(bool(is_taboo_flag)),
+                int(bool(is_constraint_flag)),
+                preference_json,
+                metadata_json,
+            ),
+        )
+        tid = int(cursor.lastrowid)
+        fts_toks = tokenize_for_fts(fts_source if fts_source is not None else (text or ""))
+        self.upsert_fts(f"turn:{tid}", "turn", scope[0], scope[1], fts_toks)
+        return tid
+
+    def raw_turns_by_ids(self, turn_ids, *, user_id="default", agent_id="default", session_id=None) -> list[dict]:
+        ids = sorted({int(tid) for tid in turn_ids if tid is not None})
+        if not ids:
+            return []
+        where, args = _scope_sql(user_id, agent_id, session_id, "r.")
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT r.* FROM raw_turns r WHERE {where} AND r.turn_id IN ({ph}) ORDER BY r.turn_id ASC",
+            (*args, *ids),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_turn_window(
+        self,
+        turn_ids,
+        window: int = 1,
+        user_id: str = "default",
+        agent_id: str = "default",
+        *,
+        by_id: bool = True,
+        session_id: str | None = None,
+    ) -> list[dict]:
+        _ = by_id
+        ids = sorted({int(tid) for tid in turn_ids if tid is not None})
+        if not ids:
+            return []
+        where, args = _scope_sql(user_id, agent_id, session_id, "r.")
+        ph = ",".join("?" for _ in ids)
+        base_rows = self.conn.execute(
+            f"SELECT r.* FROM raw_turns r WHERE {where} AND r.status!='deleted' AND r.turn_id IN ({ph}) ORDER BY r.turn_id",
+            (*args, *ids),
+        ).fetchall()
+        if not base_rows or window <= 0:
+            return [dict(r) for r in base_rows]
+        by_tid = {int(r["turn_id"]): dict(r) for r in base_rows}
+        for r in base_rows:
+            tid = int(r["turn_id"])
+            sid = r["session_id"]
+            lo, hi = max(1, tid - int(window)), tid + int(window)
+            neighbors = self.conn.execute(
+                """SELECT * FROM raw_turns
+                   WHERE user_id=? AND agent_id=? AND session_id=? AND status!='deleted'
+                     AND turn_id BETWEEN ? AND ?
+                   ORDER BY turn_id""",
+                (user_id, agent_id, sid, lo, hi),
+            ).fetchall()
+            for nb in neighbors:
+                by_tid.setdefault(int(nb["turn_id"]), dict(nb))
+        return [by_tid[k] for k in sorted(by_tid)]
+
+    fetch_raw_window = get_turn_window
+
+    def inactive_temporary_sources(self, turn_ids, *, scope=("default", "default", None), as_of=None, include_superseded=False) -> set[int]:
+        ids = sorted({int(tid) for tid in turn_ids if tid is not None})
+        if not ids:
+            return set()
+        where, args = _scope_sql(scope[0], scope[1], scope[2], "r.")
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT turn_id, status, valid_from, expires_at FROM raw_turns r WHERE {where} AND r.turn_id IN ({ph})",
+            (*args, *ids),
+        ).fetchall()
+        blocked: set[int] = set()
+        for r in rows:
+            st = r["status"]
+            if st == "deleted" or (not include_superseded and st == "superseded"):
+                blocked.add(int(r["turn_id"]))
+                continue
+            if as_of is not None:
+                if r["valid_from"] is not None and float(r["valid_from"]) > float(as_of):
+                    blocked.add(int(r["turn_id"]))
+                elif r["expires_at"] is not None and float(r["expires_at"]) <= float(as_of):
+                    blocked.add(int(r["turn_id"]))
+        return blocked
+
+    def session_turns(self, scope, *, limit=None, before=None, **_ignored) -> list[dict]:
+        where, args = _scope_sql(scope[0], scope[1], scope[2])
+        clauses = [where, "status!='deleted'"]
+        params = list(args)
+        if before is not None:
+            clauses.append("turn_id < ?")
+            params.append(int(before))
+        if limit is None:
+            rows = self.conn.execute(f"SELECT * FROM raw_turns WHERE {' AND '.join(clauses)} ORDER BY turn_id ASC", params).fetchall()
+            return [dict(r) for r in rows]
+        rows = self.conn.execute(f"SELECT * FROM raw_turns WHERE {' AND '.join(clauses)} ORDER BY turn_id DESC LIMIT ?", (*params, int(limit))).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    # ---- Table 2: memory_rules ----
+
+    def next_rule_id(self) -> str:
+        return f"r_{uuid.uuid4().hex[:14]}"
+
+    def insert_rule(
+        self,
+        *,
+        rule_id: str | None = None,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str = "default",
+        kind: str = "rule",
+        memory_type: str = "procedural",
+        epistemic_scope: str = "procedural",
+        scope_key: str = "global",
+        override_key: str = "",
+        vfs_path: str | None = None,
+        parent_path: str | None = None,
+        title: str = "",
+        plain: str = "",
+        index_summary: str = "",
+        trigger_text: str = "",
+        confidence: float = 0.85,
+        verification_status: str = "verified",
+        salience_tag: str = "core_rule",
+        always_active: bool = False,
+        staleness_status: str = "fresh",
+        stale_reason: str = "",
+        version: int = 1,
+        status: str = "active",
+        batch_id: str | None = None,
+        snapshot_of: str | None = None,
+        source_turn_ids: list[int] | tuple[int, ...] = (),
+        derived_from_ids: list[str] | tuple[str, ...] = (),
+        source_transcript_ids: list[str] | tuple[str, ...] = (),
+        timestamp: float | None = None,
+        valid_from: float | None = None,
+        valid_until: float | None = None,
+        expires_at: float | None = None,
+        occurrence_start: float | None = None,
+        occurrence_end: float | None = None,
+        is_constraint: bool = False,
+        index_search: bool = True,
+    ) -> dict[str, Any]:
+        rid = rule_id or self.next_rule_id()
+        now = time.time() if timestamp is None else float(timestamp)
+        stale_ts = now if staleness_status == "stale" else None
+        turns_json = json.dumps([int(t) for t in source_turn_ids], ensure_ascii=False)
+        derived_json = json.dumps([str(x) for x in derived_from_ids], ensure_ascii=False)
+        tids_json = json.dumps(list(dict.fromkeys(str(x) for x in source_transcript_ids if x)), ensure_ascii=False)
+        self.conn.execute(
+            """INSERT INTO memory_rules(
+                   id, user_id, agent_id, session_id, kind, memory_type, epistemic_scope,
+                   scope_key, override_key, vfs_path, parent_path, title, plain, index_summary,
+                   trigger_text, confidence, verification_status, salience_tag, always_active,
+                   staleness_status, stale_reason, stale_detected_at, version, status,
+                   batch_id, snapshot_of, source_turn_ids, derived_from_ids, source_transcript_ids,
+                   event_time_start, ingest_time, mention_time, valid_from, valid_until, expires_at,
+                   occurrence_start, occurrence_end, is_constraint, is_stale, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT (id) DO UPDATE SET
+                   kind=excluded.kind,
+                   memory_type=excluded.memory_type,
+                   epistemic_scope=excluded.epistemic_scope,
+                   scope_key=excluded.scope_key,
+                   override_key=excluded.override_key,
+                   vfs_path=excluded.vfs_path,
+                   parent_path=excluded.parent_path,
+                   title=excluded.title,
+                   plain=excluded.plain,
+                   index_summary=excluded.index_summary,
+                   trigger_text=excluded.trigger_text,
+                   confidence=excluded.confidence,
+                   verification_status=excluded.verification_status,
+                   salience_tag=excluded.salience_tag,
+                   always_active=excluded.always_active,
+                   staleness_status=excluded.staleness_status,
+                   stale_reason=excluded.stale_reason,
+                   stale_detected_at=excluded.stale_detected_at,
+                   version=excluded.version,
+                   status=excluded.status,
+                   source_turn_ids=excluded.source_turn_ids,
+                   derived_from_ids=excluded.derived_from_ids,
+                   source_transcript_ids=excluded.source_transcript_ids,
+                   updated_at=excluded.updated_at""",
+            (
+                rid,
+                user_id,
+                agent_id,
+                session_id,
+                kind,
+                memory_type,
+                epistemic_scope,
+                scope_key,
+                override_key,
+                vfs_path,
+                parent_path,
+                title,
+                plain,
+                index_summary,
+                trigger_text,
+                float(confidence),
+                verification_status,
+                salience_tag,
+                int(bool(always_active)),
+                staleness_status,
+                stale_reason,
+                stale_ts,
+                int(version),
+                status,
+                batch_id,
+                snapshot_of,
+                turns_json,
+                derived_json,
+                tids_json,
+                now,
+                now,
+                now,
+                valid_from,
+                valid_until,
+                expires_at,
+                occurrence_start,
+                occurrence_end,
+                int(bool(is_constraint or always_active or salience_tag == "taboo")),
+                int(staleness_status == "stale"),
+                now,
+                now,
+            ),
+        )
+        if index_search and status != "snapshot" and plain.strip():
+            full_idx = f"{title} {trigger_text} {plain}".strip()
+            stems = stem_features(full_idx)
+            fts_str = f"{full_idx} {' '.join(stems)}" if stems else full_idx
+            self.upsert_fts(rid, "rule", user_id, agent_id, tokenize_for_fts(fts_str))
+            if self.embedder is not None:
+                vec = self.embedder.encode([fts_str])[0]
+                self.upsert_vector(
+                    rid,
+                    "rule",
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    scope_key=scope_key,
+                    occurrence_start=occurrence_start,
+                    vector=vec,
+                    model_name=getattr(self.embedder, "model_name", ""),
+                )
+            self.index_identifiers(rid, full_idx)
+        row = self.conn.execute("SELECT * FROM memory_rules WHERE id=?", (rid,)).fetchone()
+        return _hydrate_rule(row)
+
+    def rules_by_ids(self, rule_ids, *, scope=("default", "default", None)) -> list[dict]:
+        ids = list(dict.fromkeys(str(i) for i in rule_ids if i))
+        if not ids:
+            return []
+        where, args = _scope_sql(scope[0], scope[1], scope[2])
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE {where} AND status!='snapshot' AND id IN ({ph})",
+            (*args, *ids),
+        ).fetchall()
+        return [_hydrate_rule(r) for r in rows]
+
+    facts_by_ids = rules_by_ids
+
+    def get_line(self, fact_id: str, *, scope=("default", "default", None)) -> dict | None:
+        if isinstance(fact_id, str) and fact_id.startswith("turn:") and fact_id.split(":", 1)[1].isdigit():
+            tid = int(fact_id.split(":", 1)[1])
+            rows = self.raw_turns_by_ids([tid], user_id=scope[0], agent_id=scope[1], session_id=scope[2])
+            return rows[0] if rows else None
+        rows = self.rules_by_ids([fact_id], scope=scope)
+        return rows[0] if rows else None
+
+    def evidence_fact_states(self, fact_ids, *, scope=("default", "default", None)) -> dict[str, dict]:
+        states: dict[str, dict] = {}
+        turn_ids: list[int] = []
+        rule_ids: list[str] = []
+        for fid in fact_ids or ():
+            s = str(fid)
+            if s.startswith("turn:") and s.split(":", 1)[1].isdigit():
+                turn_ids.append(int(s.split(":", 1)[1]))
+            else:
+                rule_ids.append(s)
+        if turn_ids:
+            for r in self.raw_turns_by_ids(turn_ids, user_id=scope[0], agent_id=scope[1], session_id=scope[2]):
+                states[f"turn:{int(r['turn_id'])}"] = {
+                    "id": f"turn:{int(r['turn_id'])}",
+                    "status": r.get("status", "active"),
+                    "valid_from": r.get("valid_from"),
+                    "expires_at": r.get("expires_at"),
+                    "is_stale": 0,
+                }
+        if rule_ids:
+            for r in self.rules_by_ids(rule_ids, scope=scope):
+                states[r["id"]] = {
+                    "id": r["id"],
+                    "status": r.get("status", "active"),
+                    "valid_from": r.get("valid_from"),
+                    "expires_at": r.get("expires_at"),
+                    "is_stale": int(bool(r.get("is_stale"))),
+                }
+        return states
+
+    def has_structured_facts(self, *, user_id="default", agent_id="default") -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM memory_rules WHERE user_id=? AND agent_id=? AND status IN ('active','superseded') LIMIT 1",
+            (user_id, agent_id),
+        ).fetchone()
+        return row is not None
+
+    def snapshot(self, *, scope=("default", "default", None), include_superseded=False, include_cold=True, include_derived=False) -> list[dict]:
+        _ = include_cold, include_derived
+        where, args = _scope_sql(scope[0], scope[1], scope[2])
+        st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        rows = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE {where} AND {st_sql} ORDER BY created_at ASC, id ASC",
+            args,
+        ).fetchall()
+        return [_hydrate_rule(r) for r in rows]
+
+    def list_observations(self, *, user_id="default", agent_id="default", session_id=None, include_stale=False) -> list[dict]:
+        where, args = _scope_sql(user_id, agent_id, session_id)
+        stale_sql = "" if include_stale else " AND is_stale=0"
+        rows = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE {where} AND status='active' AND memory_type='observation'{stale_sql}",
+            args,
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = _hydrate_rule(r)
+            d["content"] = d["plain"]
+            d["derived_from_fact_ids"] = d["derived_from_ids"]
+            out.append(d)
+        return out
+
+    def get_core_snapshot(self, *, user_id="default", agent_id="default") -> dict[str, Any]:
+        return {"core_profile": "", "procedural_rules": [], "prefix_version": "0"}
+
+    def facts_for_turn_ids(
+        self,
+        turn_ids,
+        *,
+        user_id="default",
+        agent_id="default",
+        session_id=None,
+        include_superseded=False,
+        include_cold=False,
+    ) -> dict[int, list[str]]:
+        _ = include_cold
+        ids = sorted({int(tid) for tid in turn_ids if tid is not None})
+        if not ids:
+            return {}
+        where, args = _scope_sql(user_id, agent_id, session_id, "r.")
+        st_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"""SELECT CAST(je.value AS INTEGER) AS tid, r.id
+                FROM memory_rules r, json_each(r.source_turn_ids) je
+                WHERE {where} AND {st_sql} AND CAST(je.value AS INTEGER) IN ({ph})
+                ORDER BY r.version DESC, r.ingest_time DESC, r.id""",
+            (*args, *ids),
+        ).fetchall()
+        mapping: dict[int, list[str]] = {}
+        for row in rows:
+            mapping.setdefault(int(row["tid"]), []).append(str(row["id"]))
+        return mapping
+
+    def historical_versions(self, fact_ids, *, scope=("default", "default", None)) -> list[dict]:
+        """Return superseded turns or snapshot revisions linked to ``fact_ids``."""
+        out: list[dict] = []
+        turn_ids = [int(str(i).split(":", 1)[1]) for i in fact_ids if str(i).startswith("turn:") and str(i).split(":", 1)[1].isdigit()]
+        if turn_ids:
+            where, args = _scope_sql(scope[0], scope[1], scope[2], "r.")
+            ph = ",".join("?" for _ in turn_ids)
+            rows = self.conn.execute(
+                f"SELECT r.* FROM raw_turns r WHERE {where} AND r.superseded_by IN ({ph})",
+                (*args, *turn_ids),
+            ).fetchall()
+            for r in rows:
+                out.append({
+                    "id": f"turn:{int(r['turn_id'])}",
+                    "plain": r["text"],
+                    "status": r["status"],
+                    "source_turn_ids": [int(r["turn_id"])],
+                    "event_time_start": float(r["event_ts"]),
+                })
+        return out
+
+    def memory_history(self, key: str, *, scope=("default", "default", None)) -> list[dict]:
+        where, args = _scope_sql(scope[0], scope[1], scope[2])
+        if isinstance(key, str) and key.startswith("turn:") and key.split(":", 1)[1].isdigit():
+            tid = int(key.split(":", 1)[1])
+            row = self.conn.execute(f"SELECT * FROM raw_turns WHERE {where} AND turn_id=?", (*args, tid)).fetchone()
+            if row is None:
+                return []
+            if row["slot_key"]:
+                rows = self.conn.execute(
+                    f"SELECT * FROM raw_turns WHERE {where} AND slot_key=? AND status!='deleted' ORDER BY event_ts ASC, turn_id ASC",
+                    (*args, row["slot_key"]),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            return [dict(row)]
+        rows = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE {where} AND (id=? OR snapshot_of=? OR vfs_path=?) ORDER BY version ASC, created_at ASC",
+            (*args, key, key, key),
+        ).fetchall()
+        return [_hydrate_rule(r) for r in rows]
+
+    # ---- Table 3: memory_fts (unified FTS5 for raw_turns + memory_rules) ----
+
+    def upsert_fts(self, doc_id: str, doc_type: str, user_id: str, agent_id: str, fts_tokens: str) -> None:
+        self.conn.execute("DELETE FROM memory_fts WHERE doc_id=?", (doc_id,))
+        self.conn.execute(
+            "INSERT INTO memory_fts(doc_id, doc_type, user_id, agent_id, fts_tokens) VALUES (?,?,?,?,?)",
+            (doc_id, doc_type, user_id, agent_id, fts_tokens),
+        )
+
+    def delete_fts(self, doc_id: str) -> None:
+        self.conn.execute("DELETE FROM memory_fts WHERE doc_id=?", (doc_id,))
+
+    def search_raw_turns_fts(
+        self,
+        query: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        top_n: int = 40,
+    ) -> list[dict]:
+        stems = stem_features(query or "")
+        ext = f"{query} {' '.join(stems)}" if stems else (query or "")
+        terms = list(dict.fromkeys(tokenize_for_fts(ext).split()))
+        terms = [t for t in terms if t not in _TURN_FTS_STOP] or terms
+        if not terms or top_n <= 0:
+            return []
+        expression = " OR ".join(f'"{t}"' for t in terms[:128])
+        fetch_lim = max(int(top_n) * 3, 96)
+        fts_rows = self.conn.execute(
+            """SELECT doc_id, bm25(memory_fts) AS bm25_score
+               FROM memory_fts
+               WHERE memory_fts MATCH ? AND doc_type='turn' AND user_id=? AND agent_id=?
+               ORDER BY bm25_score LIMIT ?""",
+            (expression, user_id, agent_id, fetch_lim),
+        ).fetchall()
+        if not fts_rows:
+            return []
+        score_by_tid: dict[int, float] = {}
+        ordered_tids: list[int] = []
+        for fr in fts_rows:
+            did = str(fr["doc_id"])
+            if did.startswith("turn:") and did.split(":", 1)[1].isdigit():
+                tid = int(did.split(":", 1)[1])
+                if tid not in score_by_tid:
+                    score_by_tid[tid] = float(fr["bm25_score"])
+                    ordered_tids.append(tid)
+        if not ordered_tids:
+            return []
+        where, args = _scope_sql(user_id, agent_id, session_id)
+        st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        ph = ",".join("?" for _ in ordered_tids)
+        rows = self.conn.execute(
+            f"SELECT * FROM raw_turns WHERE turn_id IN ({ph}) AND {where} AND {st_sql}",
+            (*ordered_tids, *args),
+        ).fetchall()
+        by_tid = {int(r["turn_id"]): dict(r) for r in rows}
+        out: list[dict] = []
+        for tid in ordered_tids:
+            row = by_tid.get(tid)
+            if row is not None:
+                row["bm25_score"] = score_by_tid[tid]
+                out.append(row)
+                if len(out) >= int(top_n):
+                    break
+        return out
+
+    def search_rules_fts(
+        self,
+        query: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        top_n: int = 30,
+    ) -> list[dict]:
+        stems = stem_features(query or "")
+        ext = f"{query} {' '.join(stems)}" if stems else (query or "")
+        terms = list(dict.fromkeys(tokenize_for_fts(ext).split()))
+        terms = [t for t in terms if t not in _TURN_FTS_STOP] or terms
+        if not terms or top_n <= 0:
+            return []
+        expression = " OR ".join(f'"{t}"' for t in terms[:128])
+        fetch_lim = max(int(top_n) * 3, 96)
+        fts_rows = self.conn.execute(
+            """SELECT doc_id, bm25(memory_fts) AS bm25_score
+               FROM memory_fts
+               WHERE memory_fts MATCH ? AND doc_type='rule' AND user_id=? AND agent_id=?
+               ORDER BY bm25_score LIMIT ?""",
+            (expression, user_id, agent_id, fetch_lim),
+        ).fetchall()
+        if not fts_rows:
+            return []
+        score_by_id: dict[str, float] = {}
+        ordered_ids: list[str] = []
+        for fr in fts_rows:
+            rid = str(fr["doc_id"])
+            if rid not in score_by_id:
+                score_by_id[rid] = float(fr["bm25_score"])
+                ordered_ids.append(rid)
+        where, args = _scope_sql(user_id, agent_id, session_id)
+        st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        ph = ",".join("?" for _ in ordered_ids)
+        rows = self.conn.execute(
+            f"SELECT * FROM memory_rules WHERE id IN ({ph}) AND {where} AND {st_sql}",
+            (*ordered_ids, *args),
+        ).fetchall()
+        by_id = {str(r["id"]): _hydrate_rule(r) for r in rows}
+        out: list[dict] = []
+        for rid in ordered_ids:
+            d = by_id.get(rid)
+            if d is not None:
+                d["bm25_score"] = score_by_id[rid]
+                out.append(d)
+                if len(out) >= int(top_n):
+                    break
+        return out
+
+    search_lexical = search_rules_fts
+    search_bm25 = search_rules_fts
+
+    # ---- Table 4: memory_vectors (unified vector store for raw_turns + memory_rules) ----
+
+    def upsert_vector(
+        self,
+        doc_id: str,
+        doc_type: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str = "default",
+        scope_key: str = "global",
+        occurrence_start: float | None = None,
+        vector=None,
+        model_name: str = "",
+    ) -> None:
+        if vector is None:
+            return
+        arr = np.asarray(vector, dtype="<f4")
+        if arr.ndim != 1 or arr.size == 0:
+            return
+        self.conn.execute(
+            """INSERT INTO memory_vectors(doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, dim, vec, model_name)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT (doc_id) DO UPDATE SET
+                   doc_type=excluded.doc_type,
+                   session_id=excluded.session_id,
+                   scope_key=excluded.scope_key,
+                   occurrence_start=excluded.occurrence_start,
+                   dim=excluded.dim,
+                   vec=excluded.vec,
+                   model_name=excluded.model_name""",
+            (doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, int(arr.size), arr.tobytes(), model_name),
+        )
+        key = (user_id, agent_id, doc_type, model_name)
+        self._vec_mem.setdefault(key, {})[doc_id] = (
+            session_id,
+            scope_key,
+            occurrence_start,
+            arr.astype(np.float32, copy=False),
+        )
+        self._vec_version += 1
+
+    def delete_vector(self, doc_id: str) -> None:
+        self.conn.execute("DELETE FROM memory_vectors WHERE doc_id=?", (doc_id,))
+        self.invalidate_vector_cache()
+
+    def invalidate_vector_cache(self) -> None:
+        self._vec_mem.clear()
+        self._vec_loaded.clear()
+        self._mat_cache.clear()
+        self._vec_version += 1
+
+    def _ensure_vectors_loaded(self, user_id: str, agent_id: str, doc_type: str, model_name: str):
+        key = (user_id, agent_id, doc_type, model_name)
+        bucket = self._vec_mem.setdefault(key, {})
+        if key in self._vec_loaded:
+            return bucket
+        cnt_row = self.conn.execute(
+            "SELECT count(*) AS cnt FROM memory_vectors WHERE user_id=? AND agent_id=? AND doc_type=? AND model_name=?",
+            (user_id, agent_id, doc_type, model_name),
+        ).fetchone()
+        db_cnt = int(cnt_row["cnt"]) if cnt_row else 0
+        if db_cnt > len(bucket):
+            rows = self.conn.execute(
+                """SELECT doc_id, session_id, scope_key, occurrence_start, vec
+                   FROM memory_vectors
+                   WHERE user_id=? AND agent_id=? AND doc_type=? AND model_name=?""",
+                (user_id, agent_id, doc_type, model_name),
+            ).fetchall()
+            for r in rows:
+                did = str(r["doc_id"])
+                if did in bucket:
+                    continue
+                blob = bytes(r["vec"]) if isinstance(r["vec"], (bytes, bytearray, memoryview)) else r["vec"]
+                vec = np.frombuffer(blob, dtype="<f4").astype(np.float32, copy=True) if isinstance(blob, bytes) else np.asarray(blob, dtype=np.float32)
+                occ = float(r["occurrence_start"]) if r["occurrence_start"] is not None else None
+                bucket[did] = (str(r["session_id"]), str(r["scope_key"] or f"user:{user_id}"), occ, vec)
+        self._vec_loaded.add(key)
+        return bucket
+
+    def search_vectors_by_type(
+        self,
+        query_vec,
+        *,
+        doc_type: str,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        model_name: str = "",
+        top_n: int = 50,
+    ) -> list[tuple[str, float, str, float | None]]:
+        if query_vec is None or top_n <= 0:
+            return []
+        q = np.asarray(query_vec, dtype=np.float32)
+        if q.ndim != 1 or q.size == 0:
+            return []
+        bucket = self._ensure_vectors_loaded(user_id, agent_id, doc_type, model_name)
+        if not bucket:
+            return []
+        cache_key = (user_id, agent_id, doc_type, session_id, model_name)
+        cached = self._mat_cache.get(cache_key)
+        if cached is not None and cached[0] == self._vec_version:
+            _, dids, scope_by_did, occ_by_did, mat = cached
+        else:
+            dids = []
+            scope_by_did: dict[str, str] = {}
+            occ_by_did: dict[str, float | None] = {}
+            vecs: list[np.ndarray] = []
+            for did, (sid, skey, occ, vec) in bucket.items():
+                if session_id is not None and sid != session_id:
+                    continue
+                if vec.size != q.size:
+                    continue
+                dids.append(did)
+                scope_by_did[did] = skey
+                occ_by_did[did] = occ
+                vecs.append(vec)
+            if not vecs:
+                return []
+            mat = np.vstack(vecs).astype(np.float32, copy=False)
+            self._mat_cache[cache_key] = (self._vec_version, dids, scope_by_did, occ_by_did, mat)
+        if mat.shape[1] != q.size:
+            return []
+        sims = mat @ q
+        k = min(int(top_n) + 12, len(dids))
+        if len(dids) > k:
+            part = np.argpartition(-sims, k - 1)[:k]
+            top_indices = part[np.argsort(-sims[part], kind="stable")]
+        else:
+            top_indices = np.argsort(-sims, kind="stable")
+        return [
+            (dids[int(i)], float(sims[int(i)]), scope_by_did[dids[int(i)]], occ_by_did[dids[int(i)]])
+            for i in top_indices
+            if float(sims[int(i)]) > 0.0
+        ]
+
+    def search_rules_hybrid(
+        self,
+        query: str,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        as_of: float | None = None,
+        top_n: int = 30,
+        rrf_k: int = 60,
+    ) -> list[dict]:
+        """Hybrid BM25 + dense vector RRF search directly over ``memory_rules``."""
+        if not query or not query.strip():
+            return []
+        stems = stem_features(query)
+        q_ext = f"{query} {' '.join(stems)}" if stems else query
+        bm25_hits = self.search_rules_fts(
+            q_ext,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_superseded,
+            top_n=top_n,
+        )
+        vec_hits: list[dict] = []
+        if self.embedder is not None:
+            qv = np.asarray(self.embedder.encode([q_ext])[0], dtype=np.float32)
+            scored = self.search_vectors_by_type(
+                qv,
+                doc_type="rule",
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                model_name=getattr(self.embedder, "model_name", ""),
+                top_n=top_n,
+            )
+            if scored:
+                rule_map = {r["id"]: r for r in self.rules_by_ids([d for d, *_ in scored], scope=(user_id, agent_id, session_id))}
+                for did, sim, _, _ in scored:
+                    r = rule_map.get(did)
+                    if r is None:
+                        continue
+                    if not include_superseded and r.get("status") != "active":
+                        continue
+                    r["vector_score"] = sim
+                    vec_hits.append(r)
+
+        scores: dict[str, float] = {}
+        by_id: dict[str, dict] = {}
+        for rk, r in enumerate(bm25_hits, start=1):
+            rid = r["id"]
+            scores[rid] = scores.get(rid, 0.0) + 1.0 / (rrf_k + rk)
+            by_id[rid] = r
+        for rk, r in enumerate(vec_hits, start=1):
+            rid = r["id"]
+            scores[rid] = scores.get(rid, 0.0) + 1.0 / (rrf_k + rk)
+            if rid not in by_id:
+                by_id[rid] = r
+            else:
+                by_id[rid]["vector_score"] = r.get("vector_score", 0.0)
+
+        out: list[dict] = []
+        for rid, sc in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top_n]:
+            r = by_id[rid]
+            if as_of is not None:
+                if r.get("valid_from") is not None and float(r["valid_from"]) > float(as_of):
+                    continue
+                if r.get("expires_at") is not None and float(r["expires_at"]) <= float(as_of):
+                    continue
+            r["rule_rrf_score"] = sc
+            r["final_score"] = sc
+            r.setdefault("ce_score", min(1.0, sc * 25.0))
+            out.append(r)
+        return out
+
+    # ---- Table 5: exact_identifiers ----
+
+    def index_identifiers(self, memory_id: str, text: str) -> None:
+        from agentmem_core.storage.chronicle import version_key
+        from agentmem_core.versioning import extract_versions
+
+        rows: list[tuple[str, str, str, str]] = []
+        for item in extract_identifiers(text or ""):
+            rows.append((memory_id, item.ident, item.ident_norm, item.ident_type))
+        for ver in extract_versions(text or ""):
+            for depth in range(1, ver.precision_depth + 1):
+                rows.append((memory_id, ver.literal, version_key(ver.numeric_tuple[:depth]), "version_precision"))
+            if ver.qualifier_op != "==":
+                rows.append((memory_id, ver.literal, "version-range:" + ver.product_family, "version_precision"))
+        if rows:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO exact_identifiers(memory_id, ident, ident_norm, ident_type) VALUES (?,?,?,?)",
+                rows,
+            )
+
+    def search_turn_identifiers(
+        self,
+        ident_norms,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        ident_types=None,
+        top_n: int = 32,
+    ) -> list[dict]:
+        norms = sorted({str(n) for n in ident_norms if n})
+        if not norms or top_n <= 0:
+            return []
+        type_sql = ""
+        extra: tuple = ()
+        if ident_types:
+            tlist = sorted({str(t) for t in ident_types})
+            type_sql = f" AND ident_type IN ({','.join('?' for _ in tlist)})"
+            extra = tuple(tlist)
+        ph = ",".join("?" for _ in norms)
+        id_rows = self.conn.execute(
+            f"""SELECT memory_id, count(DISTINCT ident_norm) AS hit_cnt
+                FROM exact_identifiers
+                WHERE ident_norm IN ({ph}){type_sql} AND memory_id LIKE 'turn:%'
+                GROUP BY memory_id
+                ORDER BY hit_cnt DESC
+                LIMIT ?""",
+            (*norms, *extra, max(int(top_n) * 4, 128)),
+        ).fetchall()
+        if not id_rows:
+            return []
+        hits_by_tid: dict[int, int] = {}
+        tids: list[int] = []
+        for ir in id_rows:
+            mid = str(ir["memory_id"])
+            if mid.startswith("turn:") and mid.split(":", 1)[1].isdigit():
+                tid = int(mid.split(":", 1)[1])
+                hits_by_tid[tid] = int(ir["hit_cnt"])
+                tids.append(tid)
+        if not tids:
+            return []
+        where, args = _scope_sql(user_id, agent_id, session_id)
+        st_sql = "status IN ('active','superseded')" if include_superseded else "status='active'"
+        tph = ",".join("?" for _ in tids)
+        rows = self.conn.execute(
+            f"SELECT * FROM raw_turns WHERE turn_id IN ({tph}) AND {where} AND {st_sql}",
+            (*tids, *args),
+        ).fetchall()
+        out = [{**dict(r), "exact_ident_hit": hits_by_tid[int(r["turn_id"])]} for r in rows]
+        out.sort(key=lambda r: (-int(r["exact_ident_hit"]), -float(r["event_ts"]), -int(r["turn_id"])))
+        return out[: int(top_n)]
+
+    def search_rule_identifiers(
+        self,
+        ident_norms,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        ident_types=None,
+        top_n: int = 32,
+    ) -> list[dict]:
+        norms = sorted({str(n) for n in ident_norms if n})
+        if not norms or top_n <= 0:
+            return []
+        where, args = _scope_sql(user_id, agent_id, session_id, "r.")
+        st_sql = "r.status IN ('active','superseded')" if include_superseded else "r.status='active'"
+        type_sql = ""
+        extra: tuple = ()
+        if ident_types:
+            tlist = sorted({str(t) for t in ident_types})
+            type_sql = f" AND e.ident_type IN ({','.join('?' for _ in tlist)})"
+            extra = tuple(tlist)
+        ph = ",".join("?" for _ in norms)
+        rows = self.conn.execute(
+            f"""SELECT r.*, count(DISTINCT e.ident_norm) AS exact_ident_hit
+                FROM exact_identifiers e
+                JOIN memory_rules r ON e.memory_id = r.id
+                WHERE e.ident_norm IN ({ph}){type_sql} AND {where} AND {st_sql}
+                GROUP BY r.id
+                ORDER BY exact_ident_hit DESC, r.event_time_start DESC, r.id
+                LIMIT ?""",
+            (*norms, *extra, *args, int(top_n)),
+        ).fetchall()
+        out = []
+        for row in rows:
+            d = _hydrate_rule(row)
+            d["exact_ident_hit"] = int(row["exact_ident_hit"])
+            out.append(d)
+        return out
+
+    def search_exact_identifiers(
+        self,
+        identifiers,
+        *,
+        user_id: str = "default",
+        agent_id: str = "default",
+        session_id: str | None = None,
+        include_superseded: bool = False,
+        top_n: int = 24,
+        **_ignored,
+    ) -> list[dict]:
+        norms = [getattr(i, "ident_norm", str(i)) for i in (identifiers or ())]
+        return self.search_rule_identifiers(
+            norms,
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_superseded=include_superseded,
+            top_n=top_n,
+        )
+
+
+def open_raw_first_store(db_url: str | Path | None = None, *, embedder=None) -> RawFirstStore:
+    """Open the consolidated 6-table Raw-First store for SQLite or SQLite+LanceDB URLs."""
+    raw = str(db_url or ":memory:").strip()
+    if raw.startswith(("lancedb://", "lance://", "sqlite+lance://")):
+        for prefix in ("lancedb:///", "lance:///", "sqlite+lance:///", "lancedb://", "lance://", "sqlite+lance://"):
+            if raw.startswith(prefix):
+                base = Path(unquote(raw.removeprefix(prefix))).expanduser().resolve()
+                base.mkdir(parents=True, exist_ok=True)
+                return RawFirstStore(base / "memory.db", embedder=embedder, lance_dir=base / "lance_vectors")
+    if raw.startswith("sqlite:///"):
+        raw = unquote(raw.removeprefix("sqlite:///"))
+    return RawFirstStore(raw, embedder=embedder)

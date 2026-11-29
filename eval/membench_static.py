@@ -6,7 +6,6 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from eval.bipolar_ablation import compare
 from eval.membench.catalog import CATEGORIES
 from eval.membench.items import normalize_trajectory
 from eval.membench.load import _iter_scenarios
@@ -15,7 +14,7 @@ from eval.static_report import official_table, write_result
 
 
 def _run(item):
-    return compare(item, compare_consolidation=True)
+    raise RuntimeError("Legacy bipolar_ablation removed; use eval.qa.membench on UnifiedMemoryEngine.")
 
 
 def sample_items(data_dir, seed, per_category):

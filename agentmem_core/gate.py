@@ -1,6 +1,6 @@
 """Precision gate over an already sorted list of scored facts."""
 
-from agentmem_core.distance import BELT
+from agentmem_core.lifecycle import BELT
 
 
 def precision_gate(ranked, *, tau_abs, allow_empty_recall, cliff_ratio, belt_prune_ratio, min_keep,

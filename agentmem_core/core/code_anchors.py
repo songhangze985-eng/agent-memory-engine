@@ -223,7 +223,7 @@ class CodeAnchorManager:
         self.store.conn.execute(
             """CREATE TABLE IF NOT EXISTS fact_code_anchors (
                 anchor_id TEXT PRIMARY KEY,
-                fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                fact_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,
                 scope_key TEXT NOT NULL DEFAULT 'global',
@@ -344,7 +344,7 @@ class CodeAnchorManager:
             params.extend(scope_chain.scopes)
         rows = self.store.conn.execute(
             f"""SELECT a.* FROM fact_code_anchors a
-                JOIN facts f ON f.id = a.fact_id
+                JOIN memory_rules f ON f.id = a.fact_id
                 WHERE {' AND '.join(clauses)}
                 ORDER BY a.created_at ASC""",
             tuple(params),
@@ -490,7 +490,7 @@ class CodeAnchorManager:
         clauses = [
             "a.user_id=?",
             "a.agent_id=?",
-            "f.status='active'",
+            "m.status='active'",
             f"({' OR '.join(match_clauses)})",
         ]
         if scope_chain is not None:
@@ -502,11 +502,9 @@ class CodeAnchorManager:
         params.append(int(limit))
 
         rows = self.store.conn.execute(
-            f"""SELECT DISTINCT m.*, f.plain, f.status, f.confidence, f.source_turn_ids,
-                       f.event_time_start, f.ingest_time, a.file_path AS matched_file, a.symbol_name AS matched_symbol
+            f"""SELECT DISTINCT m.*, a.file_path AS matched_file, a.symbol_name AS matched_symbol
                 FROM fact_code_anchors a
-                JOIN facts f ON f.id = a.fact_id
-                JOIN fact_unified_meta m ON m.fact_id = a.fact_id
+                JOIN memory_rules m ON m.id = a.fact_id
                 WHERE {' AND '.join(clauses)}
                 ORDER BY m.always_active DESC, m.updated_at DESC
                 LIMIT ?""",

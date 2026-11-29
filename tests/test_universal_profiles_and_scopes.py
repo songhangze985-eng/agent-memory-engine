@@ -150,16 +150,19 @@ def test_same_core_passes_conversational_and_coding_contracts(tmp_path):
         assert "/strategies/test.md" in code_ctx["system_prefix"]
         assert "Directory Outline" in code_ctx["dynamic_memory"]
 
-        # Verify single fact ledger: ZERO legacy vfs_nodes table created
-        tables = {
-            r[0]
-            for r in engine.store.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
+        # Verify consolidated 6-table Raw-First schema: ZERO legacy facts/blocks/vfs_nodes tables!
+        tables = set(engine.store.table_names())
+        assert tables == {
+            "raw_turns",
+            "memory_rules",
+            "memory_fts",
+            "memory_vectors",
+            "exact_identifiers",
+            "fact_code_anchors",
         }
-        assert "facts" in tables
-        assert "fact_unified_meta" in tables
         assert "vfs_nodes" not in tables
+        assert "facts" not in tables
+        assert "blocks" not in tables
     finally:
         engine.close()
 

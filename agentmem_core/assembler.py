@@ -5,6 +5,8 @@ from hashlib import sha256
 import re
 from typing import TypedDict
 
+from agentmem_core.chrono import date_iso
+from agentmem_core.linguistics import strip_speaker_prefix
 from agentmem_core.reflection import recent_observation_evidence
 from agentmem_core.retrieval.coverage import packed_facet_coverage
 from agentmem_core.lifecycle import CURRENT_STATE_SLOT_PREFIXES, LEGACY_PREFERENCE_SUMMARY, normalized_content
@@ -53,22 +55,73 @@ def _fact_label(fact):
 
 
 def _excerpt(text, query_terms, budget):
-    matches = list(re.finditer(r"\S+", text))
     if estimate_tokens(text) <= budget:
         return text
-    if not matches or budget < 1:
+    if not text or budget < 1:
         return ""
-    pivot = max(matches, key=lambda match: len(query_terms & competition_terms(match[0]))).start()
-    low, high = 0, len(text)
-    while low < high:
-        width = (low + high + 1) // 2
+    pivot = 0
+    if query_terms:
+        low = text.casefold()
+        best_pos = None
+        for term in query_terms:
+            if len(term) < 2:
+                continue
+            pos = low.find(term)
+            if pos != -1 and (best_pos is None or pos < best_pos):
+                best_pos = pos
+        if best_pos is not None:
+            pivot = best_pos
+    low_w, high_w = 0, len(text)
+    while low_w < high_w:
+        width = (low_w + high_w + 1) // 2
         start = max(0, min(len(text) - width, pivot - width // 3))
         if estimate_tokens(text[start:start + width]) <= budget:
-            low = width
+            low_w = width
         else:
-            high = width - 1
-    start = max(0, min(len(text) - low, pivot - low // 3))
-    return text[start:start + low].strip()
+            high_w = width - 1
+    start = max(0, min(len(text) - low_w, pivot - low_w // 3))
+    return text[start:start + low_w].strip()
+
+
+def compact_evidence(query: str, fact: dict) -> dict:
+    """Compact an evidence item around query terms with optional [date | speaker] prefix."""
+    body = strip_step_tags(fact["text"])
+    speaker = fact.get("speaker")
+    occurrence = date_iso(fact.get("occurrence_start"))
+    date = occurrence or (date_iso(fact.get("mention_time")) if speaker else None)
+    prefix = f"[{' | '.join(part for part in (date, speaker) if part)}] " if date or speaker else ""
+    body = strip_speaker_prefix(body, speaker)
+    body = _excerpt(body, competition_terms(query), 76 - estimate_tokens(prefix))
+    return {**fact, "text": prefix + body}
+
+
+def fit_context(ranked: list[dict], top_k: int, token_budget: int) -> list[dict]:
+    """Pack ranked evidence items into ``top_k`` and ``token_budget`` bounds."""
+    selected = []
+    used = 0
+    budget = 4 * token_budget
+    for fact in ranked:
+        if len(selected) >= top_k:
+            break
+        candidate = used + bool(used) + token_units(fact["text"])
+        if candidate <= budget:
+            selected.append(fact)
+            used = candidate
+    if not selected and ranked and top_k > 0 and token_budget > 0:
+        first = ranked[0]
+        low, high = 1, len(first["text"])
+        while low < high:
+            midpoint = (low + high + 1) // 2
+            if estimate_tokens(first["text"][:midpoint]) <= token_budget:
+                low = midpoint
+            else:
+                high = midpoint - 1
+        selected.append({**first, "text": first["text"][:low], "context_truncated": True})
+    return selected
+
+
+_compact_evidence = compact_evidence
+_fit_context = fit_context
 
 
 def _task_and_session(result, workspace, recent, budget, query):

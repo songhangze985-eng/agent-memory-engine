@@ -5,9 +5,14 @@ import json
 
 from agentmem_core.assembler import _excerpt, render_prefix
 from agentmem_core.chrono import date_iso
-from agentmem_core.distance import is_noise
-from agentmem_core.lifecycle import CURRENT_STATE_SLOT_PREFIXES, LEGACY_PREFERENCE_SUMMARY, content_hash, normalized_content
-from agentmem_core.notebook import format_fact_line
+from agentmem_core.lifecycle import (
+    CURRENT_STATE_SLOT_PREFIXES,
+    LEGACY_PREFERENCE_SUMMARY,
+    content_hash,
+    format_fact_line,
+    is_noise,
+    normalized_content,
+)
 from agentmem_core.textutil import estimate_tokens, normalize_entity, strip_step_tags
 
 

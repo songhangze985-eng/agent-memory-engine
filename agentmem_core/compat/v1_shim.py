@@ -115,6 +115,7 @@ class UnifiedVFSShim:
         always_active: bool = False,
         source_transcript_ids: list[str] = (),
         expected_version: int | None = None,
+        timestamp: float | None = None,
         user_id: str = "default",
         agent_id: str = "default",
     ) -> dict:
@@ -134,6 +135,7 @@ class UnifiedVFSShim:
             always_active=always_active,
             source_transcript_ids=source_transcript_ids,
             expected_version=expected_version,
+            timestamp=timestamp,
         )
         return {"written": bool(res.get("accepted")), "path": res["path"], "version": res.get("version"), "fact_id": res.get("fact_id")}
 
@@ -153,7 +155,13 @@ class UnifiedVFSShim:
 
     def search(self, query: str, *, user_id: str = "default", agent_id: str = "default", top_k: int = 8, reference_time=None, **_ignored) -> list[dict]:
         res = self.unified.recall(query, user_id=user_id, agent_id=agent_id, top_k=top_k, reference_time=reference_time)
-        return res["ranked"]
+        out = []
+        for h in res["ranked"]:
+            tids = list(h.get("source_transcript_ids") or ())
+            if not tids:
+                tids = [f"tr_turn_{t}" for t in (h.get("source_turn_ids") or ())]
+            out.append({**h, "path": h.get("vfs_path") or h["id"], "source_transcript_ids": tids})
+        return out
 
     def build_context(self, query: str, *, user_id: str = "default", agent_id: str = "default", token_budget: int = 2048, disclosure: str = "progressive", **_ignored) -> dict:
         ctx = self.unified.build_context(
@@ -165,8 +173,20 @@ class UnifiedVFSShim:
             profile="coding",
         )
         preloaded = self.unified.vfs.preload_always_active(user_id=user_id, agent_id=agent_id)
+        l2_hits = []
+        all_tids: list[str] = []
+        for item in ctx.get("items") or ():
+            tids = list(item.get("source_transcript_ids") or ())
+            if not tids:
+                tids = [f"tr_turn_{t}" for t in (item.get("source_turn_ids") or ())]
+            for tid in tids:
+                if tid not in all_tids:
+                    all_tids.append(tid)
+            l2_hits.append({**item, "path": item.get("vfs_path") or item.get("id", ""), "source_transcript_ids": tids})
         return {
             **ctx,
+            "l2_hits": l2_hits,
+            "source_transcript_ids": all_tids,
             "preloaded": [{"path": r["vfs_path"], "title": r["title"], "content": r["plain"]} for r in preloaded],
         }
 

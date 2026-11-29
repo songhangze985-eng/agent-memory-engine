@@ -22,7 +22,7 @@ def put(store, plain, time, *, scope=("default", "default", "conversation"), rol
     return fact, raw
 
 
-def test_adjacent_reply_indexes_both_channels_without_changing_fact_or_scope(tmp_path):
+def test_adjacent_reply_window_preserves_scope_without_legacy_fact_anchors(tmp_path):
     path = tmp_path / "chat.db"
     store = Store(path)
     first, first_turn = put(store, "Alice: Where was Project Egret calibrated? " + " laboratory instruments" * 28, 1)
@@ -31,19 +31,16 @@ def test_adjacent_reply_indexes_both_channels_without_changing_fact_or_scope(tmp
     raw = store.get_line(reply, scope=("default", "default", "conversation"))
     assert raw["plain"] == "Mina: It was calibrated at Hudson."
     assert raw["source_turn_ids"] == [reply_turn]
-    turn, context, dim, vector = store.conn.execute("SELECT turn_id,content,dim,vec FROM fact_anchors WHERE fact_id=?", (reply,)).fetchone()
-    assert turn == first_turn and "Project Egret" in context and estimate_tokens(context) <= 40
-    assert len(vector) == 4 * dim
-    assert not store.conn.execute("SELECT 1 FROM fact_anchors WHERE fact_id IN (?,?)", (first, other)).fetchall()
+    tables = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "fact_anchors" not in tables and "facts_anchor_fts" not in tables
     store.close()
 
     reopened = Store(path)
-    lexical, dense = reopened.search_turn_anchors("Project Egret?", "Project Egret", session_id="conversation")
-    assert lexical[0]["id"] == dense[0]["id"] == reply
-    assert lexical[0]["context_anchor_turn_id"] == first_turn
-    assert reopened.search_turn_anchors("Project Egret", "Project Egret", session_id="other") == ([], [])
+    window = reopened.get_turn_window([reply_turn], window=1, session_id="conversation")
+    assert [t["turn_id"] for t in window] == [first_turn, reply_turn]
+    assert "Project Egret" in window[0]["text"]
+    assert reopened.get_turn_window([reply_turn], window=1, session_id="other") == []
     assert reopened.delete_fact(reply, hard=True, scope=("default", "default", "conversation"))
-    assert not reopened.conn.execute("SELECT 1 FROM fact_anchors WHERE fact_id=?", (reply,)).fetchall()
     reopened.close()
 
 

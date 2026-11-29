@@ -34,7 +34,7 @@ _REL_LAST_MONTH = re.compile(r"\blast\s+month\b|上个月", re.I)
 
 # Explicit conversational state slot extractors (high precision — English + Chinese)
 _SLOT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
-    ("residence", re.compile(r"\b(?:moved to|relocated to|now live in|living in)\s+([A-Z][A-Za-z\s.-]{1,35}?)(?=[.,;!?\n]|$|\s+(?:and|with|for|since))", re.I)),
+    ("residence", re.compile(r"\b(?:moved to|relocated to|(?:now |currently )?live in|living in)\s+([A-Z][A-Za-z\s.-]{1,35}?)(?=[.,;!?\n]|$|\s+(?:and|with|for|since|last|this))", re.I)),
     ("residence", re.compile(r"(?:搬到|搬去|现居|住在)([\u4e00-\u9fa5A-Za-z0-9]{2,16})")),
     ("employer", re.compile(r"\b(?:started a new job at|switched jobs to|now work(?:ing)? at|working at)\s+([A-Z][A-Za-z0-9&\s.-]{1,35}?)(?=[.,;!?\n]|$|\s+(?:as|in|on|since))", re.I)),
     ("employer", re.compile(r"(?:入职|跳槽到|换工作到|在)([\u4e00-\u9fa5A-Za-z0-9]{2,16})(?:工作|上班)")),
@@ -174,132 +174,65 @@ def extract_state_slot(text: str, speaker: str | None = None) -> ExtractedSlot |
 
 
 class SlotSupersedeTracker:
-    """Tracks canonical state slots in SQLite/PostgreSQL and atomically supersedes stale values."""
+    """Tracks canonical state slots directly on ``raw_turns`` (zero extra side tables)."""
 
     def __init__(self, store):
         self.store = store
-        self._ensure_schema()
-
-    def _ensure_schema(self) -> None:
-        self.store.conn.execute(
-            """CREATE TABLE IF NOT EXISTS fact_slot_supersedes (
-                fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                speaker TEXT NOT NULL,
-                slot_key TEXT NOT NULL,
-                slot_value TEXT NOT NULL,
-                numeric_value DOUBLE PRECISION,
-                event_ts DOUBLE PRECISION NOT NULL,
-                superseded_by TEXT,
-                status TEXT NOT NULL DEFAULT 'active'
-            )"""
-        )
-        self.store.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_fss_scope_slot ON fact_slot_supersedes(user_id, agent_id, slot_key, status)"
-        )
-        self.store.conn.commit()
-
-    def register_and_supersede(
-        self,
-        *,
-        fact_id: str,
-        text: str,
-        user_id: str = "default",
-        agent_id: str = "default",
-        speaker: str | None = None,
-        event_ts: float | None = None,
-    ) -> dict | None:
-        """Extract slot for ``fact_id``; if an older active fact shares ``slot_key`` with a new value, supersede it."""
-        slot = extract_state_slot(text, speaker=speaker)
-        if slot is None:
-            return None
-        ts = time.time() if event_ts is None else float(event_ts)
-        sp = (speaker or "user").strip().casefold()
-
-        # Find earlier active facts in the same slot
-        existing = self.store.conn.execute(
-            """SELECT fact_id, slot_value, numeric_value, event_ts
-               FROM fact_slot_supersedes
-               WHERE user_id=? AND agent_id=? AND slot_key=? AND status='active' AND fact_id<>?
-               ORDER BY event_ts ASC""",
-            (user_id, agent_id, slot.slot_key, fact_id),
-        ).fetchall()
-
-        superseded_ids: list[str] = []
-        for row in existing:
-            old_fid = row["fact_id"]
-            old_ts = float(row["event_ts"])
-            old_val = row["slot_value"]
-            if old_ts <= ts and old_val != slot.slot_value:
-                self.store.conn.execute(
-                    "UPDATE fact_slot_supersedes SET status='superseded', superseded_by=? WHERE fact_id=?",
-                    (fact_id, old_fid),
-                )
-                # Mark older fact superseded in the core unified facts table as well
-                self.store.conn.execute(
-                    "UPDATE facts SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                    (ts, old_fid),
-                )
-                superseded_ids.append(old_fid)
-
-        self.store.conn.execute(
-            """INSERT INTO fact_slot_supersedes(
-                   fact_id, user_id, agent_id, speaker, slot_key, slot_value, numeric_value, event_ts, superseded_by, status
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active')
-               ON CONFLICT (fact_id) DO UPDATE SET
-                   slot_key=excluded.slot_key,
-                   slot_value=excluded.slot_value,
-                   numeric_value=excluded.numeric_value,
-                   event_ts=excluded.event_ts,
-                   status='active',
-                   superseded_by=NULL""",
-            (fact_id, user_id, agent_id, sp, slot.slot_key, slot.slot_value, slot.numeric_value, ts),
-        )
-        return {
-            "slot_key": slot.slot_key,
-            "slot_value": slot.slot_value,
-            "numeric_value": slot.numeric_value,
-            "superseded_ids": superseded_ids,
-        }
 
     def superseded_fact_ids(self, *, user_id: str = "default", agent_id: str = "default") -> set[str]:
-        rows = self.store.conn.execute(
-            "SELECT fact_id FROM fact_slot_supersedes WHERE user_id=? AND agent_id=? AND status='superseded'",
+        trows = self.store.conn.execute(
+            "SELECT turn_id FROM raw_turns WHERE user_id=? AND agent_id=? AND status='superseded'",
             (user_id, agent_id),
         ).fetchall()
-        return {row["fact_id"] for row in rows}
+        return {f"turn:{int(r['turn_id'])}" for r in trows}
 
     def superseding_fact_ids(self, *, user_id: str = "default", agent_id: str = "default") -> set[str]:
-        rows = self.store.conn.execute(
-            """SELECT DISTINCT superseded_by FROM fact_slot_supersedes
+        trows = self.store.conn.execute(
+            """SELECT DISTINCT superseded_by FROM raw_turns
                WHERE user_id=? AND agent_id=? AND superseded_by IS NOT NULL""",
             (user_id, agent_id),
         ).fetchall()
-        return {row["superseded_by"] for row in rows if row["superseded_by"]}
+        return {f"turn:{int(r['superseded_by'])}" for r in trows if r["superseded_by"] is not None}
 
     def chain_for_facts(self, fact_ids: list[str], *, user_id: str = "default", agent_id: str = "default") -> dict[str, list[dict]]:
         """Return ordered slot-revision chains ``slot_key -> [oldest..newest]`` touching any of ``fact_ids``."""
         ids = list(dict.fromkeys(fact_ids))
         if not ids:
             return {}
-        placeholders = ",".join("?" for _ in ids)
-        slot_rows = self.store.conn.execute(
-            f"""SELECT DISTINCT slot_key FROM fact_slot_supersedes
-                WHERE user_id=? AND agent_id=? AND fact_id IN ({placeholders})""",
-            (user_id, agent_id, *ids),
-        ).fetchall()
         chains: dict[str, list[dict]] = {}
-        for srow in slot_rows:
-            skey = srow["slot_key"]
-            members = self.store.conn.execute(
-                """SELECT s.*, f.plain, f.event_time_start, f.source_turn_ids
-                   FROM fact_slot_supersedes s
-                   JOIN facts f ON f.id = s.fact_id
-                   WHERE s.user_id=? AND s.agent_id=? AND s.slot_key=?
-                   ORDER BY s.event_ts ASC, s.fact_id ASC""",
-                (user_id, agent_id, skey),
+        turn_ids = [
+            int(i.split(":", 1)[1])
+            for i in ids
+            if isinstance(i, str) and i.startswith("turn:") and i.split(":", 1)[1].isdigit()
+        ]
+        if turn_ids:
+            ph = ",".join("?" for _ in turn_ids)
+            tslots = self.store.conn.execute(
+                f"""SELECT DISTINCT slot_key FROM raw_turns
+                    WHERE user_id=? AND agent_id=? AND slot_key IS NOT NULL AND turn_id IN ({ph})""",
+                (user_id, agent_id, *turn_ids),
             ).fetchall()
-            if len(members) >= 2:
-                chains[skey] = [dict(m) for m in members]
+            for srow in tslots:
+                skey = srow["slot_key"]
+                members = self.store.conn.execute(
+                    """SELECT turn_id, text, event_ts, mention_time, occurrence_start, status, slot_key, slot_value, superseded_by
+                       FROM raw_turns
+                       WHERE user_id=? AND agent_id=? AND slot_key=? AND status != 'deleted'
+                       ORDER BY COALESCE(occurrence_start, event_ts) ASC, turn_id ASC""",
+                    (user_id, agent_id, skey),
+                ).fetchall()
+                if len(members) >= 2:
+                    chains[skey] = [
+                        {
+                            "fact_id": f"turn:{int(m['turn_id'])}",
+                            "plain": m["text"],
+                            "event_time_start": float(m["event_ts"]),
+                            "event_ts": float(m["occurrence_start"] if m["occurrence_start"] is not None else m["event_ts"]),
+                            "status": m["status"],
+                            "slot_key": m["slot_key"],
+                            "slot_value": m["slot_value"],
+                            "source_turn_ids": [int(m["turn_id"])],
+                        }
+                        for m in members
+                    ]
         return chains

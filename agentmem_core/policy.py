@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import re
 
-from agentmem_core.distance import MIN_REL, is_noise, is_override
-from agentmem_core.notebook import format_fact_line
+from agentmem_core.lifecycle import MIN_REL, format_fact_line, is_noise, is_override
 from agentmem_core.store import key_type
 from agentmem_core.textutil import char_bigrams, jaccard, normalize_entity, parse_before_ordinal
 

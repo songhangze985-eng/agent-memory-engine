@@ -12,20 +12,43 @@ from html import escape
 from http.client import HTTPException
 from typing import Callable, Literal
 
-from agentmem_core.assembler import _excerpt, assemble_context, render_prefix
+from agentmem_core.assembler import (
+    _compact_evidence,
+    _excerpt,
+    _fit_context,
+    assemble_context,
+    render_prefix,
+)
 from agentmem_core.chrono import date_iso, parse_session_clock, resolve_temporal_spans
 from agentmem_core.categories import GENERAL_CATEGORY
-from agentmem_core.distance import (BELT, EPSILON, INNER, NEWS_KEY, NEWS_TOPIC, OUTER,
-                                consolidation_count, inner_boundary, is_noise, score_bipolar, unit_interval)
 from agentmem_core.embeddings import OpenAICompatibleEmbedder
 from agentmem_core.extract import extract_facts, is_greeting
 from agentmem_core.gate import precision_gate
 from agentmem_core.identifiers import compares_versions, eligible_identifiers, extract_identifiers
-from agentmem_core.lifecycle import (allergy_slot, changes_state, content_hash, decay_factor, explicit_preference,
-                                 matching_attributes, normalized_content)
+from agentmem_core.lifecycle import (
+    ACTIONS,
+    BELT,
+    EPSILON,
+    INNER,
+    NEWS_KEY,
+    NEWS_TOPIC,
+    OUTER,
+    allergy_slot,
+    changes_state,
+    consolidation_count,
+    content_hash,
+    decay_factor,
+    explicit_preference,
+    format_fact_line,
+    inner_boundary,
+    is_noise,
+    line_body,
+    matching_attributes,
+    normalized_content,
+    unit_interval,
+)
 from agentmem_core.linguistics import strip_speaker_prefix
 from agentmem_core.llm import FatalLLMError, MockLLMClient, loads_json_object
-from agentmem_core.notebook import ACTIONS, apply_write_op, format_fact_line, line_body, render_block
 from agentmem_core.policy import REFUSAL, decide_layout, decide_origin, plan_answer
 from agentmem_core.prompts import render_prompt
 from agentmem_core.queryparse import parse_query_rules
@@ -46,11 +69,9 @@ from agentmem_core.foresight import interval
 from agentmem_core.store import key_type
 from agentmem_core.temporal import absolute_event_text, competition_terms, parse_temporal_intent, temporal_competition
 from agentmem_core.textutil import char_bigrams, estimate_tokens, jaccard, normalize_entity, step_ids_in, strip_step_tags, token_units, tokenize_for_fts
-from agentmem_core.timeline import TimelineBook
 from agentmem_core.vector import HashedTfidfEmbedder, weighted_rrf
 from agentmem_core.verification import admissible_evidence, assess_claims, evidence_matches_query, fact_is_current
 from agentmem_core.working_memory import TaskWorkspace
-from agentmem_core.zaxis import collapse_and_scan_z_axis, order_far_to_near
 
 _RECALL_CUE = re.compile(r"记得|回忆|偏好|爱看|喜欢|\b(?:remember|recall|prefer|like)\b", re.I)
 _QUESTION_CUE = re.compile(r"[?？]|啥|什么|哪|\b(?:what|which|who|when|where|why|how)\b", re.I)
@@ -91,10 +112,6 @@ class CognitiveMemoryEngine(TaskWorkspace):
         self.store = open_store(db_url, path=db_path, embedder=self.vector)
         self.enable_casual_bypass = bool(enable_casual_bypass)
         self.categories = tuple(dict.fromkeys(name.strip() for name in (categories or []) if name.strip()))
-        self.timeline = TimelineBook(delta_t_buffer, enabled=enable_timeline_buffer)
-        self.timeline.layer1 = self.store.load_timeline(1)
-        self.timeline.layer2 = self.store.load_timeline(2)
-        self.timeline.events = int(self.store.get_meta("timeline_events") or 0)
         self.origin, self.radius = self._control_state(DEFAULT_SCOPE)
         self.pending: list[dict] = []
         if type(working_window) is not int or working_window < 1:
@@ -131,30 +148,11 @@ class CognitiveMemoryEngine(TaskWorkspace):
         return None, 0.25
 
     def _record_timeline(self, layer, payload, now, scope, event_time=None):
-        position, last = self.store.last_timeline_node(layer, scope=scope)
-        tail = [last] if last else []
-        self.timeline.buffer(tail, payload, now)
-        if last is None or len(tail) > 1:
-            position += 1
-        node = tail[-1]
-        self.store.save_timeline_node(layer, position, node, scope=scope, event_time=event_time)
-        if scope == DEFAULT_SCOPE:
-            events = int(self.store.get_meta("timeline_events") or 0) + 1
-            self.store.set_meta("timeline_events", str(events))
-            return layer, position, node, events
+        _ = layer, payload, now, scope, event_time
         return None
 
     def _refresh_timeline(self, change):
-        if change is None:
-            return
-        layer, position, node, events = change
-        nodes = self.timeline.layer1 if layer == 1 else self.timeline.layer2
-        if events != self.timeline.events + 1 or position > len(nodes):
-            self.timeline.layer1 = self.store.load_timeline(1)
-            self.timeline.layer2 = self.store.load_timeline(2)
-        else:
-            nodes[position:position + 1] = [node]
-        self.timeline.events = events
+        _ = change
 
     def retain(self, text=None, *, buffered_turn_id=None, **options):
         if buffered_turn_id is None:
@@ -314,11 +312,6 @@ class CognitiveMemoryEngine(TaskWorkspace):
         matches = [fact for fact in exact if fact["expires_at"] is None and fact["epistemic_scope"] == "world"
                    and fact["role"] == job["role"] and (event is None or fact["event_time_start"] == event)]
         level = "hash"
-        if not matches:
-            hits = self.store.search_vector(text, user_id=scope[0], agent_id=scope[1], session_id=scope[2],
-                                            include_superseded=False, top_n=3, memory_type="fact")
-            matches = [fact for fact in hits if fact["vector_score"] >= 0.92 and compatible(fact)]
-            level = "semantic"
         if len(matches) != 1:
             return None
         with self.store.transaction():
@@ -328,9 +321,7 @@ class CognitiveMemoryEngine(TaskWorkspace):
             if not self.store.merge_line_mentions(target, step_ids_in(job["text"]), scope=scope, turn_id=turn_id,
                                                   accessed_at=job["ts"], exact_version=True):
                 return None
-            change = self._record_timeline(2, {"topic": matches[0]["topic"], "operations": 1}, job["ts"], scope, event)
             self.store.finish_turns([turn_id])
-        self._refresh_timeline(change)
         return [{"action": "NOOP", "target_line_id": target, "dedup_level": level}]
 
     def _write_turn(self, job):
@@ -341,18 +332,13 @@ class CognitiveMemoryEngine(TaskWorkspace):
         duplicate = self._deduplicate(job) if not job.get("validity", (None, None))[1] and not job.get("chronicle") else None
         if duplicate is not None:
             return {"facts": facts, "operations": duplicate, "queued": False, "turn_id": job["turn_id"]}
-        step_ids = step_ids_in(text)
         greeting = is_greeting(text)
-        offline = isinstance(self.llm, MockLLMClient) or job.get("offline", False)
         slot = _allergy_slot_for_turn(job)
         if slot:
-            # A state declaration goes through the ledger's slot revision, including cross-session claims.
-            offline = True
             extracted = facts or extract_facts(text)
             note = extracted[0] if extracted else {"topic": "健康禁忌", "zkeys": [], "isolated": False, "is_greeting": False}
             facts = [{**note, "text": text.strip(), "attribute": "", "value": slot.removeprefix("allergy:"), "delete": False}]
         elif preference := _preference_for_turn(job):
-            offline = True
             facts = facts or extract_facts(text) or [{
                 "text": text.strip(), "topic": "情绪观点", "attribute": "", "value": preference["value"],
                 "zkeys": ["类目:情绪观点"], "isolated": False, "is_greeting": False,
@@ -360,27 +346,13 @@ class CognitiveMemoryEngine(TaskWorkspace):
         candidates = [] if greeting else self._candidate_blocks(text, scope, facts)
         if greeting:
             ops = []
-        elif offline:
+        else:
+            facts = facts or extract_facts(text)
             ops = decide_layout(candidates, facts, now)["write_operations"]
             if not facts and len(text.strip()) >= 16:
                 existing = next((block for block in candidates if block["topic"] == NEWS_TOPIC), None)
                 ops = [{"action": "APPEND_ADJACENT_LINE", "target_block_id": existing["id"] if existing else "NEW",
                         "topic": NEWS_TOPIC, "formatted_line": format_fact_line(now, text), "z_axis_keys": [NEWS_KEY]}]
-        else:
-            context = self.store.session_turns(scope, limit=self.working_window, before=job["turn_id"])
-            prompt = render_prompt("layout", step_id=str(step_ids[0]) if step_ids else "",
-                                   candidate_2d_blocks=candidates, raw_turn_text=escape(text), role=escape(job["role"]),
-                                   timestamp=now, categories=list(self.categories),
-                                   current_date_iso=datetime.fromtimestamp(job["event_time"] if job["event_time"] is not None else now, timezone.utc).date().isoformat(),
-                                   recent_turns=[{"role": row["role"], "text": escape(row["text"])} for row in context
-                                                 if row["turn_id"] < job["turn_id"]])
-            def fallback_layout():
-                nonlocal facts
-                facts = extract_facts(text)
-                return decide_layout(candidates, facts, now)
-
-            data, fallback = self._call_json(prompt, fallback_layout, _valid_operations)
-            ops = data["write_operations"]
         if job.get("validity", (None, None))[1] is not None and not any(
                 op["action"] not in {"NOOP", "DELETE_LINE"} for op in ops):
             keys = [key for fact in facts for key in fact.get("zkeys", [])]
@@ -388,11 +360,6 @@ class CognitiveMemoryEngine(TaskWorkspace):
             ops = [{"action": "TEMPORARY_OVERRIDE", "target_block_id": "NEW", "topic": GENERAL_CATEGORY,
                     "formatted_line": format_fact_line(now, text), "z_axis_keys": list(dict.fromkeys(keys))}]
         applied = self._apply_operations(job, candidates, ops)
-        if not offline and not greeting and not fallback:
-            facts = [{"text": line_body(op["formatted_line"]), "topic": op["topic"], "attribute": op["attribute"],
-                      "value": op.get("value") or "", "zkeys": op["z_axis_keys"],
-                      "isolated": op["action"] == "INSERT_ISOLATED_LINE"}
-                     for op in applied if op["action"] not in {"NOOP", "DELETE_LINE"}]
         return {"facts": facts, "operations": applied, "queued": False, "turn_id": job["turn_id"]}
 
     def _apply_operations(self, job, candidates, ops, *, batch=None):
@@ -453,25 +420,18 @@ class CognitiveMemoryEngine(TaskWorkspace):
                              "topic": topic, "attribute": attribute}
                 if rewritten != plain:
                     operation["formatted_line"] = format_fact_line(now, rewritten)
-                line_id = apply_write_op(self.store, operation, topic=topic, attribute=attribute,
-                                         value=op.get("value") or "", plain=plain, timestamp=now, alias=alias,
-                                         scope=scope, role=source["role"], event_time=effective_time, source_step_ids=step_ids,
-                                         source_turn_ids=sources, valid_from=validity[0], expires_at=validity[1],
-                                         epistemic_scope=_epistemic_scope(source, plain), chronicle=chronicle)
+                line_id = _apply_store_write_op(self.store, operation, topic=topic, attribute=attribute,
+                                                value=op.get("value") or "", plain=plain, timestamp=now, alias=alias,
+                                                scope=scope, role=source["role"], event_time=effective_time, source_step_ids=step_ids,
+                                                source_turn_ids=sources, valid_from=validity[0], expires_at=validity[1],
+                                                epistemic_scope=_epistemic_scope(source, plain), chronicle=chronicle)
                 if line_id:
                     if action == "OVERWRITE_SAME_LINE":
                         alias[target] = line_id
                     if re.fullmatch(r"pending-\d+", op.get("operation_id") or ""):
                         alias[op["operation_id"]] = line_id
                     applied.append({**operation, "line_id": line_id})
-            writes = [op for op in applied if op.get("line_id")]
-            if writes:
-                topic = next((op.get("topic") for op in reversed(writes) if op.get("topic")), "撤销")
-                change = self._record_timeline(2, {"topic": topic, "operations": len(writes),
-                                                  "is_conflict": any(op.get("is_conflict_or_override") for op in writes)},
-                                               now, scope, job["event_time"])
             self.store.finish_turns(pending)
-        self._refresh_timeline(change)
         return applied
 
     def flush_session(self, session_id, *, user_id="default", agent_id="default", timestamp=None):
@@ -480,54 +440,20 @@ class CognitiveMemoryEngine(TaskWorkspace):
         operations = []
         if not rows:
             return {"turn_ids": [], "operations": []}
-        now = self._now() if timestamp is None else float(timestamp)
         jobs = {row["turn_id"]: {"text": row["text"], "ts": row["ingest_ts"], "event_time": row["event_ts"],
                                "scope": scope, "role": row["role"], "turn_id": row["turn_id"], "facts": [],
                                "chronicle": {"mention_time": row["mention_time"] if row["mention_time"] is not None else row["event_ts"],
                                              "speaker": row["speaker"], "origin_turn": row["turn_id"], "raw": row["text"]}
                                if row["mention_time"] is not None or row["speaker"] else None}
                 for row in rows}
-        unresolved = jobs
-        data = None
-        if not isinstance(self.llm, MockLLMClient):
-            unresolved = {}
-            for turn_id, job in jobs.items():
-                if _allergy_slot_for_turn(job) or _preference_for_turn(job):
-                    operations.extend(self._apply_job(job)["operations"])
-                    continue
-                with self.store.reuse_write_vectors():
-                    duplicate = self._deduplicate(job) if not job.get("validity", (None, None))[1] and not job.get("chronicle") else None
-                if duplicate is None:
-                    unresolved[turn_id] = job
-                else:
-                    operations.extend(duplicate)
-            if unresolved:
-                last = next(reversed(unresolved.values()))
-                candidates = self._candidate_blocks("\n".join(job["text"] for job in unresolved.values()), scope, [])
-                prompt = render_prompt("layout", step_id="", candidate_2d_blocks=candidates, raw_turn_text="", role="session",
-                                       timestamp=now, categories=list(self.categories),
-                                       current_date_iso=datetime.fromtimestamp(last["event_time"], timezone.utc).date().isoformat(),
-                                       batch_turns=[{"turn_id": turn_id, "role": escape(job["role"]), "text": escape(job["text"]),
-                                                     "needs_extraction": turn_id in unresolved,
-                                                     "event_date": datetime.fromtimestamp(job["event_time"], timezone.utc).date().isoformat()}
-                                                    for turn_id, job in jobs.items()],
-                                       recent_turns=[{"role": row["role"], "text": escape(row["text"])} for row in
-                                                     self.store.session_turns(scope, limit=self.working_window, before=min(jobs))])
-                data, _ = self._call_json(prompt, lambda: None, lambda payload: _valid_operations(payload) and all(
-                    op.get("source_turn_ids") and set(op["source_turn_ids"]) <= unresolved.keys()
-                    for op in payload["write_operations"]))
-                if data is not None:
-                    ordered = sorted(data["write_operations"], key=lambda op: max(op["source_turn_ids"]))
-                    operations.extend(self._apply_operations({**last, "ts": now}, candidates, ordered, batch=unresolved))
-        if data is None and unresolved:
-            from agentmem_core.lifecycle import resolve_subject
+        from agentmem_core.lifecycle import resolve_subject
 
-            prior = self.store.session_turns(scope, limit=1, before=min(unresolved))
-            previous = prior[-1]["text"] if prior else ""
-            for job in unresolved.values():
-                resolved = resolve_subject(job["text"], previous, extract_facts)
-                operations.extend(self._apply_job({**job, "text": resolved, "facts": extract_facts(resolved), "offline": True})["operations"])
-                previous = resolved
+        prior = self.store.session_turns(scope, limit=1, before=min(jobs))
+        previous = prior[-1]["text"] if prior else ""
+        for job in jobs.values():
+            resolved = resolve_subject(job["text"], previous, extract_facts)
+            operations.extend(self._apply_job({**job, "text": resolved, "facts": extract_facts(resolved), "offline": True})["operations"])
+            previous = resolved
         self.pending[:] = [job for job in self.pending if job["turn_id"] not in jobs]
         return {"turn_ids": list(jobs), "operations": operations}
 
@@ -738,16 +664,15 @@ class CognitiveMemoryEngine(TaskWorkspace):
                                  and ce_score >= tau_abs and (not direct or fact["entity_anchor"])) else 1.0
             decay_val = 1.0 if historical_query or (include_cold and fact["tier"] == "cold") else decay_factor(
                 fact, maintenance.get("as_of"), maintenance.get("half_life_days", 30))
-            if enable_bipolar:
-                tagged = score_bipolar({**fact, "ce_score": ce_score, "attention_weight": attention}, c_max=c_max, radius=radius,
-                                       bipolar_lambda=self.bipolar_lambda, epsilon=self.epsilon,
-                                       status_weight=status_weight, decay=decay_val)
-            else:
-                flat_score = ce_score * status_weight * decay_val
-                tagged = {**fact, "ce_score": ce_score, "attention_weight": attention, "r_m": 0.0,
-                          "bipolar_weight": 1.0, "bipolar_factor": 1.0, "status_weight": status_weight,
-                          "score": flat_score, "bipolar_score": flat_score, "final_score": flat_score,
-                          "zone": INNER, "decay_factor": decay_val}
+            is_outer = bool(fact.get("isolated") or fact.get("is_conflict_or_override") or fact.get("is_constraint"))
+            is_belt = not is_outer and (is_noise(fact) or (c_max >= 4 and consolidation_count(fact) < max(2, c_max // 2)))
+            zone = OUTER if is_outer else (BELT if is_belt else INNER)
+            noise_scale = 0.25 if (enable_bipolar and zone == BELT) else 1.0
+            flat_score = ce_score * status_weight * decay_val * noise_scale
+            tagged = {**fact, "ce_score": ce_score, "attention_weight": attention, "r_m": 0.0,
+                      "bipolar_weight": noise_scale, "bipolar_factor": noise_scale, "status_weight": status_weight,
+                      "score": flat_score, "bipolar_score": flat_score, "final_score": flat_score,
+                      "zone": zone, "decay_factor": decay_val}
             score = tagged["final_score"]
             if use_context_score:
                 score += anchor_bonus[index]
@@ -782,9 +707,14 @@ class CognitiveMemoryEngine(TaskWorkspace):
                 tagged["state_tag"] = "[可能已过时/较早记录]"
             for key in keys or fact["category_z_keys"][:1] or ["未分桶"]:
                 buckets.setdefault(key, []).append(tagged)
-        scan = order_far_to_near(circle.get("z_axis_scan_order_far_to_near", []), list(dict.fromkeys([*direct, *buckets])))
-        collapsed = collapse_and_scan_z_axis(buckets, scan)
-        ranked = [{**fact, "z_bucket": bucket["z_bucket"]} for bucket in collapsed for fact in bucket["facts"]]
+        scan = list(dict.fromkeys([*direct, *buckets]))
+        seen_ranked_ids: set[str] = set()
+        ranked = []
+        for bkey in scan:
+            for fact in buckets.get(bkey, ()):
+                if fact["id"] not in seen_ranked_ids:
+                    seen_ranked_ids.add(fact["id"])
+                    ranked.append({**fact, "z_bucket": bkey})
         time_direction = 1 if temporal.order_hint == "earliest" else -1
         ranked.sort(key=lambda fact: (-fact.get("version_confidence", 0),
                                      fact.get("version_prerelease", False) if fact.get("version_grade") == "CONTAINED_SPECIFIC" else False,
@@ -1218,17 +1148,15 @@ class CognitiveMemoryEngine(TaskWorkspace):
                 "partial": bool(approved and missing), "answered_facets": answered, "unanswered_facets": missing}
 
     def timeline_stats(self, *, user_id="default", agent_id="default", session_id=None) -> dict:
-        scope = (user_id, agent_id, session_id)
-        layer1 = self.store.load_timeline(1, scope=scope)
-        layer2 = self.store.load_timeline(2, scope=scope)
-        events = sum(node.get("event_count", 1) for node in (*layer1, *layer2))
-        nodes = len(layer1) + len(layer2)
-        return {"events": events, "nodes": nodes, "layer1": len(layer1), "layer2": len(layer2),
-                "reduction": None if events <= 0 else 1.0 - nodes / events}
+        _ = user_id, agent_id, session_id
+        return {"events": 0, "nodes": 0, "layer1": 0, "layer2": 0, "reduction": None}
 
     def render(self, *, user_id="default", agent_id="default", session_id=None) -> str:
         blocks = self.store.blocks_for_prompt(scope=(user_id, agent_id, session_id))
-        return "\n\n".join(f"# {block['topic']}\n{render_block(block['lines'])}" for block in blocks)
+        return "\n\n".join(
+            f"# {block['topic']}\n" + "\n".join(line["formatted"] for line in block["lines"])
+            for block in blocks
+        )
 
     def _call_json(self, prompt, fallback, validator):
         try:
@@ -1279,15 +1207,38 @@ def _epistemic_scope(source, plain):
     return "world"
 
 
-def _compact_evidence(query, fact):
-    body = strip_step_tags(fact["text"])
-    speaker = fact.get("speaker")
-    occurrence = date_iso(fact.get("occurrence_start"))
-    date = occurrence or (date_iso(fact.get("mention_time")) if speaker else None)
-    prefix = f"[{' | '.join(part for part in (date, speaker) if part)}] " if date or speaker else ""
-    body = strip_speaker_prefix(body, speaker)
-    body = _excerpt(body, competition_terms(query), 76 - estimate_tokens(prefix))
-    return {**fact, "text": prefix + body}
+def _apply_store_write_op(store, op, *, topic, attribute, value, plain, timestamp, alias, scope, role,
+                          event_time, source_step_ids, source_turn_ids, valid_from=None, expires_at=None,
+                          epistemic_scope="world", chronicle=None):
+    action = op["action"]
+    if action == "NOOP":
+        return None
+    target = alias.get(op.get("target_line_id") or "", op.get("target_line_id") or "")
+    if action == "DELETE_LINE":
+        return target if target and store.delete_fact(target, ingest_time=timestamp, hard=False, scope=scope) else None
+    formatted = op.get("formatted_line") or format_fact_line(timestamp, plain, isolated=(action == "INSERT_ISOLATED_LINE"))
+    eff_plain = line_body(formatted) or plain
+    zkeys = list(op.get("z_axis_keys") or ())
+    isolated = action == "INSERT_ISOLATED_LINE" or bool(op.get("isolated"))
+    is_conflict = bool(op.get("is_conflict_or_override") or action in {"OVERWRITE_SAME_LINE", "TEMPORARY_OVERRIDE"})
+    surprise = float(op.get("surprise_score") or (0.95 if is_conflict or isolated else 0.25))
+    if action == "OVERWRITE_SAME_LINE" and target:
+        return store.supersede_fact(
+            target, formatted=formatted, plain=eff_plain, attribute=attribute, value=value, surprise=surprise,
+            layout=action, isolated=isolated, is_conflict=is_conflict, zkeys=zkeys, ingest_time=timestamp,
+            event_time_start=event_time, scope=scope, role=role, current_step_ids=source_step_ids,
+            source_turn_ids=source_turn_ids, chronicle=chronicle,
+        )
+    block_id = op.get("target_block_id") or "NEW"
+    if block_id == "NEW" or block_id.startswith("NEW:"):
+        block_id = store.create_block(topic, timestamp, scope=scope)
+    return store.insert_fact(
+        block_id=block_id, formatted=formatted, plain=eff_plain, attribute=attribute, value=value, surprise=surprise,
+        layout=action, isolated=isolated, is_conflict=is_conflict, zkeys=zkeys, ingest_time=timestamp,
+        event_time_start=event_time, scope=scope, role=role, source_step_ids=source_step_ids,
+        source_turn_ids=source_turn_ids, valid_from=valid_from, expires_at=expires_at,
+        epistemic_scope=epistemic_scope, chronicle=chronicle,
+    )
 
 
 def _valid_operations(data):
@@ -1345,27 +1296,3 @@ def _validate_belt_config(ratio, min_keep):
 def baseline_rrf(candidates):
     return sorted((fact for fact in candidates if fact.get("baseline_rrf_score", fact["rrf_score"]) > 0),
                   key=lambda fact: (-fact.get("baseline_rrf_score", fact["rrf_score"]), fact["id"]))
-
-
-def _fit_context(ranked, top_k, token_budget):
-    selected = []
-    used = 0
-    budget = 4 * token_budget
-    for fact in ranked:
-        if len(selected) >= top_k:
-            break
-        candidate = used + bool(used) + token_units(fact["text"])
-        if candidate <= budget:
-            selected.append(fact)
-            used = candidate
-    if not selected and ranked and top_k > 0 and token_budget > 0:
-        first = ranked[0]
-        low, high = 1, len(first["text"])
-        while low < high:
-            midpoint = (low + high + 1) // 2
-            if estimate_tokens(first["text"][:midpoint]) <= token_budget:
-                low = midpoint
-            else:
-                high = midpoint - 1
-        selected.append({**first, "text": first["text"][:low], "context_truncated": True})
-    return selected

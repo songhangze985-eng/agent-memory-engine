@@ -15,11 +15,11 @@
     "protocol_version": "1.0.0",
     "protocol_sha256": "e232828db8cf2bc690f5f32ed4bd8a6b87b2a96ae56b5e4ae479f686f6ba5db4",
     "granularity": "procedural-rule + code-anchor",
-    "commit_hash": "0aa3ec8-dirty",
+    "commit_hash": "4810593-dirty",
     "seed": 42,
     "dataset": "coding_reuse_pairs(n=30, stale_traps=10, distractors=10)",
     "dataset_sha256": "synthetic/in-memory",
-    "timestamp_utc": "2026-11-24T06:22:26Z"
+    "timestamp_utc": "2026-11-29T05:18:53Z"
   },
   "gate_pass": true,
   "summary": {
@@ -31,14 +31,14 @@
     "with_memory_avg_steps": 1.0,
     "step_reduction_pct": 77.27,
     "no_memory_avg_tokens": 2391.7,
-    "with_memory_avg_tokens": 648.7,
-    "token_reduction_pct": 72.88,
+    "with_memory_avg_tokens": 605.7,
+    "token_reduction_pct": 74.68,
     "experience_fix_recall": 1.0,
     "false_injection_rate": 0.0,
     "stale_drift_detection_rate": 1.0,
     "stale_rule_misleading_rate": 0.0,
-    "ambient_p50_ms": 1.516,
-    "ambient_p95_ms": 3.879,
+    "ambient_p50_ms": 1.478,
+    "ambient_p95_ms": 3.206,
     "ambient_llm_calls": 0
   },
   "by_pitfall_class": {
@@ -49,7 +49,7 @@
       "no_memory_avg_steps": 4.1,
       "with_memory_avg_steps": 1.0,
       "no_memory_avg_tokens": 2250.0,
-      "with_memory_avg_tokens": 581.5,
+      "with_memory_avg_tokens": 551.6,
       "fix_recall": 1.0
     },
     "project_convention": {
@@ -59,7 +59,7 @@
       "no_memory_avg_steps": 4.2,
       "with_memory_avg_steps": 1.0,
       "no_memory_avg_tokens": 2185.0,
-      "with_memory_avg_tokens": 643.9,
+      "with_memory_avg_tokens": 597.4,
       "fix_recall": 1.0
     },
     "env_error": {
@@ -69,7 +69,7 @@
       "no_memory_avg_steps": 4.9,
       "with_memory_avg_steps": 1.0,
       "no_memory_avg_tokens": 2740.0,
-      "with_memory_avg_tokens": 720.6,
+      "with_memory_avg_tokens": 668.0,
       "fix_recall": 1.0
     }
   },
@@ -84,8 +84,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2400,
-      "with_memory_tokens": 598,
-      "ambient_ms": 2.561
+      "with_memory_tokens": 564,
+      "ambient_ms": 2.129
     },
     {
       "id": "ver_02_sqlalchemy_2",
@@ -97,8 +97,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2200,
-      "with_memory_tokens": 595,
-      "ambient_ms": 1.313
+      "with_memory_tokens": 561,
+      "ambient_ms": 1.55
     },
     {
       "id": "ver_03_fastapi_lifespan",
@@ -110,8 +110,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2700,
-      "with_memory_tokens": 600,
-      "ambient_ms": 1.385
+      "with_memory_tokens": 565,
+      "ambient_ms": 1.235
     },
     {
       "id": "ver_04_react_router_v6",
@@ -123,8 +123,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2100,
-      "with_memory_tokens": 566,
-      "ambient_ms": 1.607
+      "with_memory_tokens": 536,
+      "ambient_ms": 1.874
     },
     {
       "id": "ver_05_openai_sdk_v1",
@@ -136,8 +136,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2300,
-      "with_memory_tokens": 576,
-      "ambient_ms": 1.288
+      "with_memory_tokens": 553,
+      "ambient_ms": 1.17
     },
     {
       "id": "ver_06_pytest_8_tmpdir",
@@ -149,8 +149,8 @@
       "no_memory_steps": 6,
       "with_memory_steps": 1,
       "no_memory_tokens": 3200,
-      "with_memory_tokens": 602,
-      "ambient_ms": 3.823
+      "with_memory_tokens": 566,
+      "ambient_ms": 2.155
     },
     {
       "id": "ver_07_ts5_verbatim_module",
@@ -162,8 +162,8 @@
       "no_memory_steps": 3,
       "with_memory_steps": 1,
       "no_memory_tokens": 1900,
-      "with_memory_tokens": 547,
-      "ambient_ms": 2.202
+      "with_memory_tokens": 527,
+      "ambient_ms": 1.131
     },
     {
       "id": "ver_08_numpy_2_copy",
@@ -175,8 +175,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2100,
-      "with_memory_tokens": 597,
-      "ambient_ms": 2.762
+      "with_memory_tokens": 563,
+      "ambient_ms": 2.11
     },
     {
       "id": "ver_09_ruff_lint_section",
@@ -188,8 +188,8 @@
       "no_memory_steps": 3,
       "with_memory_steps": 1,
       "no_memory_tokens": 1600,
-      "with_memory_tokens": 531,
-      "ambient_ms": 1.432
+      "with_memory_tokens": 513,
+      "ambient_ms": 1.307
     },
     {
       "id": "ver_10_psycopg3_placeholders",
@@ -201,8 +201,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2000,
-      "with_memory_tokens": 603,
-      "ambient_ms": 1.289
+      "with_memory_tokens": 568,
+      "ambient_ms": 1.257
     },
     {
       "id": "conv_01_uv_pytest",
@@ -214,8 +214,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2600,
-      "with_memory_tokens": 597,
-      "ambient_ms": 2.161
+      "with_memory_tokens": 563,
+      "ambient_ms": 1.929
     },
     {
       "id": "conv_02_utc_timestamps",
@@ -227,8 +227,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2100,
-      "with_memory_tokens": 580,
-      "ambient_ms": 1.205
+      "with_memory_tokens": 546,
+      "ambient_ms": 1.7
     },
     {
       "id": "conv_03_api_envelope",
@@ -240,8 +240,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2500,
-      "with_memory_tokens": 580,
-      "ambient_ms": 1.548
+      "with_memory_tokens": 547,
+      "ambient_ms": 1.412
     },
     {
       "id": "conv_04_idempotency_header",
@@ -253,8 +253,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2800,
-      "with_memory_tokens": 733,
-      "ambient_ms": 1.713
+      "with_memory_tokens": 669,
+      "ambient_ms": 1.941
     },
     {
       "id": "conv_05_migration_prefix",
@@ -266,8 +266,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 1900,
-      "with_memory_tokens": 588,
-      "ambient_ms": 2.043
+      "with_memory_tokens": 553,
+      "ambient_ms": 1.582
     },
     {
       "id": "conv_06_no_sync_requests",
@@ -279,8 +279,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2200,
-      "with_memory_tokens": 738,
-      "ambient_ms": 1.67
+      "with_memory_tokens": 671,
+      "ambient_ms": 1.384
     },
     {
       "id": "conv_07_decimal_money",
@@ -292,8 +292,8 @@
       "no_memory_steps": 3,
       "with_memory_steps": 1,
       "no_memory_tokens": 1700,
-      "with_memory_tokens": 738,
-      "ambient_ms": 1.634
+      "with_memory_tokens": 670,
+      "ambient_ms": 1.225
     },
     {
       "id": "conv_08_feature_flag_registry",
@@ -305,8 +305,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2000,
-      "with_memory_tokens": 578,
-      "ambient_ms": 1.407
+      "with_memory_tokens": 546,
+      "ambient_ms": 1.044
     },
     {
       "id": "conv_09_structured_log_keys",
@@ -318,8 +318,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2100,
-      "with_memory_tokens": 571,
-      "ambient_ms": 1.483
+      "with_memory_tokens": 539,
+      "ambient_ms": 1.22
     },
     {
       "id": "conv_10_error_code_enum",
@@ -331,8 +331,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 1950,
-      "with_memory_tokens": 736,
-      "ambient_ms": 1.858
+      "with_memory_tokens": 670,
+      "ambient_ms": 1.863
     },
     {
       "id": "env_01_openblas_threads",
@@ -344,8 +344,8 @@
       "no_memory_steps": 6,
       "with_memory_steps": 1,
       "no_memory_tokens": 3600,
-      "with_memory_tokens": 615,
-      "ambient_ms": 1.173
+      "with_memory_tokens": 579,
+      "ambient_ms": 1.587
     },
     {
       "id": "env_02_pg_port_5433",
@@ -357,7 +357,7 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2900,
-      "with_memory_tokens": 623,
+      "with_memory_tokens": 590,
       "ambient_ms": 1.215
     },
     {
@@ -370,8 +370,8 @@
       "no_memory_steps": 6,
       "with_memory_steps": 1,
       "no_memory_tokens": 3400,
-      "with_memory_tokens": 802,
-      "ambient_ms": 1.61
+      "with_memory_tokens": 739,
+      "ambient_ms": 1.952
     },
     {
       "id": "env_04_sqlite_wal_busy",
@@ -383,8 +383,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2600,
-      "with_memory_tokens": 999,
-      "ambient_ms": 3.924
+      "with_memory_tokens": 904,
+      "ambient_ms": 3.213
     },
     {
       "id": "env_05_node_heap_limit",
@@ -396,8 +396,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2200,
-      "with_memory_tokens": 592,
-      "ambient_ms": 1.264
+      "with_memory_tokens": 561,
+      "ambient_ms": 3.384
     },
     {
       "id": "env_06_ssl_cert_bundle",
@@ -409,8 +409,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2900,
-      "with_memory_tokens": 615,
-      "ambient_ms": 4.094
+      "with_memory_tokens": 579,
+      "ambient_ms": 3.121
     },
     {
       "id": "env_07_onnx_threads",
@@ -422,8 +422,8 @@
       "no_memory_steps": 6,
       "with_memory_steps": 1,
       "no_memory_tokens": 3300,
-      "with_memory_tokens": 608,
-      "ambient_ms": 1.447
+      "with_memory_tokens": 572,
+      "ambient_ms": 1.636
     },
     {
       "id": "env_08_psycopg_binary",
@@ -435,8 +435,8 @@
       "no_memory_steps": 4,
       "with_memory_steps": 1,
       "no_memory_tokens": 2300,
-      "with_memory_tokens": 571,
-      "ambient_ms": 3.339
+      "with_memory_tokens": 539,
+      "ambient_ms": 3.197
     },
     {
       "id": "env_09_pythonpath_editable",
@@ -448,8 +448,8 @@
       "no_memory_steps": 3,
       "with_memory_steps": 1,
       "no_memory_tokens": 1500,
-      "with_memory_tokens": 970,
-      "ambient_ms": 4.235
+      "with_memory_tokens": 865,
+      "ambient_ms": 3.165
     },
     {
       "id": "env_10_docker_colima_sock",
@@ -461,8 +461,8 @@
       "no_memory_steps": 5,
       "with_memory_steps": 1,
       "no_memory_tokens": 2700,
-      "with_memory_tokens": 811,
-      "ambient_ms": 2.101
+      "with_memory_tokens": 752,
+      "ambient_ms": 1.753
     }
   ],
   "stale_traps": [
