@@ -21,6 +21,8 @@ jobs:
         run: python3 -m eval.gates.run_gates --skip-long-horizon
       - name: Tier 1 — Step C Coding Reuse & Staleness Gate (G2)
         run: python3 -m eval.coding.run_coding_eval --out /tmp/coding_gate.json --md-out /tmp/coding_gate.md
+      - name: Tier 1 — Real Git Repo, Multi-Process Hook & Leak-Free SWE Gate
+        run: python3 -m eval.coding.real_repo_eval --out /tmp/real_repo_gate.json
       - name: Tier 1 — Step D Mixed-Profile & Scope-Chain Gate
         run: python3 -m eval.hybrid.realmem_eval --out /tmp/hybrid_gate.json --md-out /tmp/hybrid_gate.md
       - name: Tier 1 — Small Mock Eval Smoke

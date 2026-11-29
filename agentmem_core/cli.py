@@ -43,6 +43,16 @@ def main(argv=None):
     amb_cmd.add_argument("--project-id", default=None)
     amb_cmd.add_argument("--token-budget", type=int, default=None)
 
+    verify_cmd = commands.add_parser("verify-anchors", help="Verify C1 code anchors against workspace & git HEAD and flag drifted rules stale")
+    verify_cmd.add_argument("--repo-root", default=".")
+    verify_cmd.add_argument("--changed-file", action="append", dest="changed_files", default=[])
+    verify_cmd.add_argument("--user-id", default="default")
+    verify_cmd.add_argument("--agent-id", default="default")
+    verify_cmd.add_argument("--repo-id", default=None)
+    verify_cmd.add_argument("--fact-id", default=None)
+    verify_cmd.add_argument("--all-agents", action="store_true")
+    verify_cmd.add_argument("--profile", default="coding")
+
     host_cmd = commands.add_parser("host", help="Install, configure sharing, or handle hooks for general-purpose coding hosts (claude-code/cc, codex, opencode)")
     host_sub = host_cmd.add_subparsers(dest="host_action", required=True)
     host_install = host_sub.add_parser("install")
@@ -53,7 +63,15 @@ def main(argv=None):
     host_install.add_argument("--profile", default="coding")
     host_install.add_argument("--repo-id", default=None)
     host_install.add_argument("--isolate-host", action="store_true", help="Isolate this host into its own per-agent_id DB and policy")
+    host_install.add_argument("--with-git-hooks", action="store_true", help="Also install non-destructive git post-checkout and post-merge C1 anchor hooks")
     host_install.add_argument("--dry-run", action="store_true")
+
+    host_git = host_sub.add_parser("install-git-hooks", help="Install non-destructive git post-checkout/post-merge anchor verification hooks")
+    host_git.add_argument("--repo-root", default=".")
+    host_git.add_argument("--user-id", default="default")
+    host_git.add_argument("--repo-id", default=None)
+    host_git.add_argument("--command", default="agentmem-core")
+    host_git.add_argument("--dry-run", action="store_true")
 
     host_hook = host_sub.add_parser("hook")
     host_hook.add_argument("host_name", choices=("claude-code", "cc", "codex"))
@@ -153,10 +171,36 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
 
+    if command == "verify-anchors":
+        engine = UnifiedMemoryEngine(db_url=db_url, profile=args["profile"])
+        with closing(engine):
+            result = engine.verify_anchors(
+                repo_root=args["repo_root"],
+                changed_files=args["changed_files"] or None,
+                user_id=args["user_id"],
+                agent_id=args["agent_id"],
+                repo_id=args["repo_id"],
+                fact_id=args["fact_id"],
+                all_agents=args["all_agents"],
+            )
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0
+
     if command == "host":
-        from agentmem_core.hosts import handle_host_hook, install_host
+        from agentmem_core.hosts import handle_host_hook, install_git_hooks, install_host
 
         action = args.pop("host_action")
+        if action == "install-git-hooks":
+            result = install_git_hooks(
+                args["repo_root"],
+                db_path=db_url,
+                user_id=args["user_id"],
+                repo_id=args["repo_id"],
+                command=args["command"],
+                dry_run=args["dry_run"],
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return 0
         if action == "sharing":
             engine = UnifiedMemoryEngine(db_url=db_url, profile=args["profile"])
             with closing(engine):
@@ -187,6 +231,7 @@ def main(argv=None):
                 profile=args["profile"],
                 repo_id=args["repo_id"],
                 isolate_host=args["isolate_host"],
+                with_git_hooks=args["with_git_hooks"],
                 dry_run=args["dry_run"],
             )
             print(json.dumps(result, ensure_ascii=False, indent=2, default=str))

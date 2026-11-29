@@ -17,6 +17,7 @@ from agentmem_core.hosts.codex import (
     render_codex_agents_snippet,
     render_codex_config_toml,
 )
+from agentmem_core.hosts.git_hooks import DEFAULT_GIT_HOOKS, install_git_hooks
 from agentmem_core.hosts.opencode import install_opencode, render_opencode_config
 
 HOST_ALIASES: dict[str, str] = {
@@ -48,13 +49,14 @@ def install_host(
     profile: str = "coding",
     repo_id: str | None = None,
     isolate_host: bool = False,
+    with_git_hooks: bool = False,
     command: str = "agentmem-core",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     canonical = resolve_host_name(host)
     eff_agent = agent_id or canonical
     if canonical == "claude-code":
-        return install_claude_code(
+        result = install_claude_code(
             repo_root,
             db_path=db_path,
             user_id=user_id,
@@ -65,8 +67,8 @@ def install_host(
             command=command,
             dry_run=dry_run,
         )
-    if canonical == "codex":
-        return install_codex(
+    elif canonical == "codex":
+        result = install_codex(
             repo_root,
             db_path=db_path,
             user_id=user_id,
@@ -77,17 +79,31 @@ def install_host(
             command=command,
             dry_run=dry_run,
         )
-    return install_opencode(
-        repo_root,
-        db_path=db_path,
-        user_id=user_id,
-        agent_id=eff_agent,
-        profile=profile,
-        repo_id=repo_id,
-        isolate_host=isolate_host,
-        command=command,
-        dry_run=dry_run,
-    )
+    else:
+        result = install_opencode(
+            repo_root,
+            db_path=db_path,
+            user_id=user_id,
+            agent_id=eff_agent,
+            profile=profile,
+            repo_id=repo_id,
+            isolate_host=isolate_host,
+            command=command,
+            dry_run=dry_run,
+        )
+    if with_git_hooks:
+        result = {
+            **result,
+            "git_hooks": install_git_hooks(
+                repo_root,
+                db_path=result.get("db_path") or db_path,
+                user_id=user_id,
+                repo_id=repo_id,
+                command=command,
+                dry_run=dry_run,
+            ),
+        }
+    return result
 
 
 def handle_host_hook(
@@ -130,12 +146,14 @@ def handle_host_hook(
 
 
 __all__ = [
+    "DEFAULT_GIT_HOOKS",
     "SUPPORTED_HOSTS",
     "handle_claude_code_hook",
     "handle_codex_hook",
     "handle_host_hook",
     "install_claude_code",
     "install_codex",
+    "install_git_hooks",
     "install_host",
     "install_opencode",
     "render_claude_code_hooks_config",

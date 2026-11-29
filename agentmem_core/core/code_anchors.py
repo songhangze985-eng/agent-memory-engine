@@ -5,21 +5,46 @@ import ast
 import hashlib
 import json
 import re
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+try:
+    import tomllib  # Python 3.11+ stdlib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.scopes import ScopeChain, normalize_scope_key
 from agentmem_core.storage.raw_first import _agent_sql
 
 ANCHOR_TYPES = ("file", "symbol", "line_range", "git_commit", "package_version")
-_GENERIC_SYMBOL_RE_TEMPLATE = r"(?:def|class|function|func|const|let|var|type|interface|struct)\s+{name}\b"
+
+_BRACE_SUFFIXES = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs",
+})
+_GENERIC_SYMBOL_RE_TEMPLATE = r"(?:def|class|function|func|fn|const|let|var|type|interface|struct|enum|trait)\s+{name}\b"
 _DEP_LINE_RE = re.compile(
-    r"""['"]?([A-Za-z0-9_.-]+)['"]?\s*(?:((?:==|>=|<=|~=|!=|>|<)[0-9A-Za-z._,*+-]+)|[:=]\s*['"]?([~^><=!*0-9A-Za-z._,+-]+)['"]?)"""
+    r"""['"]?([A-Za-z0-9_./@-]+)['"]?\s*(?:((?:==|>=|<=|~=|!=|>|<)[0-9A-Za-z._,*+-]+)|[:=]\s*['"]?([~^><=!*0-9A-Za-z._,+-]+)['"]?)"""
 )
+_GO_MOD_LINE_RE = re.compile(r"^\s*(?:require\s+)?([A-Za-z0-9_./-]+)\s+(v[0-9][^\s/]*)\b")
+_LOCK_PKG_BLOCK_RE = re.compile(r"\[\[package\]\](.*?)(?=\n\[\[|\Z)", re.S)
+_TOML_NAME_RE = re.compile(r'^\s*name\s*=\s*["\']([^"\']+)["\']', re.M)
+_TOML_VER_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.M)
+_CARGO_INLINE_VER_RE = re.compile(r'version\s*=\s*["\']([^"\']+)["\']')
+
+# Optional pluggable tree-sitter extractor hook: (text, symbol_name, suffix) -> source_slice | None
+_TREESITTER_EXTRACTOR: Callable[[str, str, str], str | None] | None = None
+
+
+def set_treesitter_extractor(fn: Callable[[str, str, str], str | None] | None) -> None:
+    """Register an optional external tree-sitter symbol extractor hook (zero hard dependency)."""
+    global _TREESITTER_EXTRACTOR
+    _TREESITTER_EXTRACTOR = fn
 
 
 def normalize_rel_path(path: str | Path) -> str:
@@ -57,59 +82,661 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
-def extract_symbol_source(text: str, symbol_name: str, *, suffix: str = "") -> str | None:
-    """Extract canonical source slice for a Python AST symbol or generic code symbol."""
-    if not symbol_name:
-        return None
-    target = symbol_name.strip()
-    if suffix.casefold() == ".py" or not suffix:
+def _mask_brace_code(text: str, *, suffix: str = "", keep_strings: bool = False) -> str:
+    """Mask comments (and optionally string contents) with spaces while preserving line breaks.
+
+    Preserves exact character offsets and line numbers so brace depth tracking and
+    declaration regexes never get confused by braces or keywords inside strings or comments.
+    Handles ``//``, ``/* ... */``, ``"..."``, ``'...'`` (including Rust lifetimes ``'a``),
+    JS/TS/Go backtick strings, and Rust raw strings ``r#"..."#``.
+    """
+    is_rust = suffix.casefold() == ".rs"
+    is_backtick_lang = suffix.casefold() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go"}
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        # Line comment //
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # Block comment /* ... */ (supports nested comments in Rust)
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n and depth > 0:
+                if is_rust and text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        # Rust raw string r#"..."# or br#"..."#
+        if is_rust and ch in ("r", "b") and (
+            (ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"))
+            or (ch == "b" and i + 2 < n and text[i + 1] == "r" and text[i + 2] in ('"', "#"))
+        ):
+            start = i
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                closing = '"' + ("#" * hashes)
+                end_pos = text.find(closing, j + 1)
+                stop = (end_pos + len(closing)) if end_pos != -1 else n
+                seg = text[start:stop]
+                if keep_strings:
+                    out.append(seg)
+                else:
+                    out.extend("\n" if c == "\n" else " " for c in seg)
+                i = stop
+                continue
+        # Double-quoted string
+        if ch == '"':
+            out.append('"' if keep_strings else " ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if keep_strings:
+                        out.append(c)
+                        out.append(text[i + 1])
+                    else:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == '"':
+                    out.append('"' if keep_strings else " ")
+                    i += 1
+                    break
+                out.append(c if keep_strings else ("\n" if c == "\n" else " "))
+                i += 1
+            continue
+        # Backtick template / raw string (JS/TS/Go)
+        if ch == "`" and is_backtick_lang:
+            out.append("`" if keep_strings else " ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if suffix.casefold() != ".go" and c == "\\" and i + 1 < n:
+                    if keep_strings:
+                        out.append(c)
+                        out.append(text[i + 1])
+                    else:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "`":
+                    out.append("`" if keep_strings else " ")
+                    i += 1
+                    break
+                out.append(c if keep_strings else ("\n" if c == "\n" else " "))
+                i += 1
+            continue
+        # Single-quoted string/char (skip Rust lifetimes like 'a / 'static)
+        if ch == "'":
+            if is_rust:
+                # Rust char literal: 'x', '\n', '\x7f', '\u{1234}'
+                char_m = re.match(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", text[i : i + 16])
+                if not char_m:
+                    out.append(ch)
+                    i += 1
+                    continue
+                seg = char_m.group(0)
+                out.append(seg if keep_strings else (" " * len(seg)))
+                i += len(seg)
+                continue
+            out.append("'" if keep_strings else " ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if keep_strings:
+                        out.append(c)
+                        out.append(text[i + 1])
+                    else:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "'":
+                    out.append("'" if keep_strings else " ")
+                    i += 1
+                    break
+                out.append(c if keep_strings else ("\n" if c == "\n" else " "))
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_brace(masked: str, open_pos: int) -> int:
+    """Return index of matching ``}`` for ``{`` at ``open_pos`` in masked source, or -1."""
+    depth = 0
+    for idx in range(open_pos, len(masked)):
+        ch = masked[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _offset_to_line(text: str, pos: int) -> int:
+    return text.count("\n", 0, max(0, pos)) + 1
+
+
+def _brace_decl_patterns(suffix: str) -> list[tuple[str, re.Pattern[str]]]:
+    suf = suffix.casefold()
+    if suf == ".go":
+        return [
+            ("method", re.compile(r"^\s*func\s*\(\s*\w+\s+\*?([A-Za-z_]\w*)\s*\)\s*([A-Za-z_]\w*)\s*\(", re.M)),
+            ("function", re.compile(r"^\s*func\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\(", re.M)),
+            ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b", re.M)),
+        ]
+    if suf == ".rs":
+        return [
+            ("impl", re.compile(r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:<>]*\s+for\s+)?([A-Za-z_]\w*)\b", re.M)),
+            ("function", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(", re.M)),
+            ("type", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)\b", re.M)),
+        ]
+    if suf in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        return [
+            ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b", re.M)),
+            ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(", re.M)),
+            ("arrow", re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:<[^>]*>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>", re.M)),
+            ("interface", re.compile(r"^\s*(?:export\s+)?(?:interface|enum)\s+([A-Za-z_$][\w$]*)\b", re.M)),
+            ("type", re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=", re.M)),
+        ]
+    # Java / C# / C++ / C fallback
+    return [
+        ("class", re.compile(r"^\s*(?:public|private|protected|internal|abstract|final|static|\s)*(?:class|interface|struct|enum)\s+([A-Za-z_]\w*)\b", re.M)),
+        ("function", re.compile(r"^\s*(?:public|private|protected|static|async|virtual|override|inline|extern|\s)*[A-Za-z_][\w<>,\s*&:\[\]]*\s+([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const\s*)?\{", re.M)),
+    ]
+
+
+_TS_METHOD_RE = re.compile(
+    r"^\s*(?:public|private|protected|static|readonly|override|abstract|async|get|set|\s)*"
+    r"([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;{}]*\)\s*(?::[^{;]+)?\{",
+    re.M,
+)
+_TS_NON_METHOD_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "constructor", "return", "else", "try", "do"})
+_RUST_FN_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(",
+    re.M,
+)
+
+
+def list_symbols_in_source(text: str, *, suffix: str = "") -> list[dict[str, Any]]:
+    """List top-level and class/impl member symbols with exact 1-based line ranges.
+
+    Supports Python via ``ast`` and TS/JS/Go/Rust/Java/C++ via a zero-dependency
+    string/comment-aware brace-scope parser.
+    """
+    if not text:
+        return []
+    suf = suffix.casefold()
+    symbols: list[dict[str, Any]] = []
+
+    if suf == ".py" or (not suf and ("def " in text or "class " in text)):
         try:
             tree = ast.parse(text)
-            lines = text.splitlines()
-            parts = target.split(".")
-            if len(parts) == 2:
-                cls_name, method_name = parts
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ClassDef) and node.name == cls_name:
-                        for child in node.body:
-                            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == method_name:
-                                end = getattr(child, "end_lineno", child.lineno)
-                                return "\n".join(lines[child.lineno - 1 : end])
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == target:
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     end = getattr(node, "end_lineno", node.lineno)
-                    return "\n".join(lines[node.lineno - 1 : end])
-            if suffix.casefold() == ".py":
-                return None
+                    symbols.append({
+                        "name": node.name,
+                        "qualified_name": node.name,
+                        "kind": "function",
+                        "line_start": node.lineno,
+                        "line_end": end,
+                    })
+                elif isinstance(node, ast.ClassDef):
+                    end = getattr(node, "end_lineno", node.lineno)
+                    symbols.append({
+                        "name": node.name,
+                        "qualified_name": node.name,
+                        "kind": "class",
+                        "line_start": node.lineno,
+                        "line_end": end,
+                    })
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            cend = getattr(child, "end_lineno", child.lineno)
+                            symbols.append({
+                                "name": child.name,
+                                "qualified_name": f"{node.name}.{child.name}",
+                                "kind": "method",
+                                "line_start": child.lineno,
+                                "line_end": cend,
+                            })
+            if suf == ".py" or symbols:
+                return symbols
         except SyntaxError:
-            if suffix.casefold() == ".py":
-                return None
+            if suf == ".py":
+                return []
 
-    # Generic fallback for TS/JS/Go/Rust/etc.
-    pat = re.compile(_GENERIC_SYMBOL_RE_TEMPLATE.format(name=re.escape(target)))
+    if suf in _BRACE_SUFFIXES or not suf:
+        masked = _mask_brace_code(text, suffix=suf, keep_strings=False)
+        n = len(masked)
+        # Precompute top-level brace depth at line starts so nested local functions don't shadow top-level symbols
+        line_depths: dict[int, int] = {}
+        depth = 0
+        line_start_pos = 0
+        line_depths[0] = 0
+        for idx, ch in enumerate(masked):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif ch == "\n":
+                line_start_pos = idx + 1
+                line_depths[line_start_pos] = depth
+
+        seen_spans: set[tuple[str, int]] = set()
+        for kind, pat in _brace_decl_patterns(suf):
+            for m in pat.finditer(masked):
+                line_pos = masked.rfind("\n", 0, m.start()) + 1
+                if line_depths.get(line_pos, 0) != 0:
+                    continue
+                if kind == "method" and suf == ".go":
+                    recv, mname = m.group(1), m.group(2)
+                    name = mname
+                    qname = f"{recv}.{mname}"
+                else:
+                    name = m.group(1)
+                    qname = name
+
+                # Find body opening brace or statement terminator (e.g. single-line TS type / arrow)
+                brace_pos = masked.find("{", m.end() - 1)
+                semi_pos = masked.find(";", m.end())
+                nl_pos = masked.find("\n", m.end())
+                if kind in ("type", "arrow") and (brace_pos == -1 or (semi_pos != -1 and semi_pos < brace_pos)):
+                    end_pos = semi_pos if semi_pos != -1 else (nl_pos if nl_pos != -1 else n - 1)
+                elif brace_pos != -1:
+                    end_pos = _find_matching_brace(masked, brace_pos)
+                    if end_pos == -1:
+                        end_pos = min(n - 1, brace_pos + 1)
+                else:
+                    end_pos = nl_pos if nl_pos != -1 else n - 1
+
+                l_start = _offset_to_line(text, m.start())
+                l_end = _offset_to_line(text, end_pos)
+                key = (qname, l_start)
+                if key not in seen_spans:
+                    seen_spans.add(key)
+                    symbols.append({
+                        "name": name,
+                        "qualified_name": qname,
+                        "kind": kind,
+                        "line_start": l_start,
+                        "line_end": l_end,
+                    })
+
+                # Parse member methods inside TS/JS class or Rust impl blocks
+                if kind == "class" and brace_pos != -1 and end_pos > brace_pos and suf in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+                    body_masked = masked[brace_pos + 1 : end_pos]
+                    # Track depth inside class body (only capture depth-0 methods)
+                    b_depth = 0
+                    b_line_depths = {0: 0}
+                    for b_i, b_c in enumerate(body_masked):
+                        if b_c == "{":
+                            b_depth += 1
+                        elif b_c == "}":
+                            b_depth = max(0, b_depth - 1)
+                        elif b_c == "\n":
+                            b_line_depths[b_i + 1] = b_depth
+                    for mm in _TS_METHOD_RE.finditer(body_masked):
+                        mname = mm.group(1)
+                        if mname in _TS_NON_METHOD_KEYWORDS:
+                            continue
+                        ml_pos = body_masked.rfind("\n", 0, mm.start()) + 1
+                        if b_line_depths.get(ml_pos, 0) != 0:
+                            continue
+                        m_open = brace_pos + 1 + mm.end() - 1
+                        m_close = _find_matching_brace(masked, m_open)
+                        if m_close == -1:
+                            continue
+                        ml_start = _offset_to_line(text, brace_pos + 1 + mm.start())
+                        ml_end = _offset_to_line(text, m_close)
+                        mq = f"{name}.{mname}"
+                        if (mq, ml_start) not in seen_spans:
+                            seen_spans.add((mq, ml_start))
+                            symbols.append({
+                                "name": mname,
+                                "qualified_name": mq,
+                                "kind": "method",
+                                "line_start": ml_start,
+                                "line_end": ml_end,
+                            })
+                elif kind == "impl" and brace_pos != -1 and end_pos > brace_pos and suf == ".rs":
+                    body_masked = masked[brace_pos + 1 : end_pos]
+                    for rm in _RUST_FN_RE.finditer(body_masked):
+                        mname = rm.group(1)
+                        abs_start = brace_pos + 1 + rm.start()
+                        m_open = masked.find("{", brace_pos + 1 + rm.end())
+                        if m_open == -1 or m_open >= end_pos:
+                            continue
+                        m_close = _find_matching_brace(masked, m_open)
+                        if m_close == -1:
+                            continue
+                        ml_start = _offset_to_line(text, abs_start)
+                        ml_end = _offset_to_line(text, m_close)
+                        mq = f"{name}::{mname}"
+                        if (mq, ml_start) not in seen_spans:
+                            seen_spans.add((mq, ml_start))
+                            symbols.append({
+                                "name": mname,
+                                "qualified_name": mq,
+                                "kind": "method",
+                                "line_start": ml_start,
+                                "line_end": ml_end,
+                            })
+
+    symbols.sort(key=lambda s: (s["line_start"], -(s["line_end"] - s["line_start"])))
+    return symbols
+
+
+def find_enclosing_symbols(
+    text: str,
+    changed_lines: list[int] | tuple[int, ...] | set[int],
+    *,
+    suffix: str = "",
+) -> list[str]:
+    """Return the most specific enclosing symbol names covering any of ``changed_lines``."""
+    if not text or not changed_lines:
+        return []
+    syms = list_symbols_in_source(text, suffix=suffix)
+    if not syms:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for line_no in sorted(int(x) for x in changed_lines if int(x) > 0):
+        # Pick the innermost (smallest span) enclosing symbol for each touched line
+        enclosing = [s for s in syms if s["line_start"] <= line_no <= s["line_end"]]
+        if not enclosing:
+            continue
+        enclosing.sort(key=lambda s: (s["line_end"] - s["line_start"], 0 if s["kind"] in ("method", "function", "arrow") else 1))
+        chosen = enclosing[0]["qualified_name"]
+        if chosen not in seen:
+            seen.add(chosen)
+            found.append(chosen)
+    return found
+
+
+def extract_symbol_source(text: str, symbol_name: str, *, suffix: str = "") -> str | None:
+    """Extract canonical source slice for a Python AST symbol, brace-scoped symbol, or optional tree-sitter hook."""
+    if not symbol_name or not text:
+        return None
+    target = symbol_name.strip()
+
+    # Optional pluggable tree-sitter hook takes priority if user registered one
+    if _TREESITTER_EXTRACTOR is not None:
+        try:
+            ts_src = _TREESITTER_EXTRACTOR(text, target, suffix)
+            if ts_src is not None:
+                return ts_src
+        except Exception:
+            pass
+
     lines = text.splitlines()
+    syms = list_symbols_in_source(text, suffix=suffix)
+    # Normalize Class::method vs Class.method for cross-syntax lookup
+    norm_alt = target.replace("::", ".") if "::" in target else target.replace(".", "::")
+    # 1. Exact qualified_name match
+    for s in syms:
+        if s["qualified_name"] in (target, norm_alt):
+            return "\n".join(lines[s["line_start"] - 1 : s["line_end"]])
+    # 2. Exact unqualified name match (prefer function/method/class/type over impl)
+    for s in syms:
+        if s["name"] == target and s["kind"] != "impl":
+            return "\n".join(lines[s["line_start"] - 1 : s["line_end"]])
+    for s in syms:
+        if s["name"] == target:
+            return "\n".join(lines[s["line_start"] - 1 : s["line_end"]])
+
+    # If the file is a known AST/brace language, do NOT fall back to blind 25-line regex
+    if suffix.casefold() in ({".py"} | _BRACE_SUFFIXES):
+        return None
+
+    # Generic fallback for unknown languages
+    pat = re.compile(_GENERIC_SYMBOL_RE_TEMPLATE.format(name=re.escape(target)))
     for idx, line in enumerate(lines):
         if pat.search(line):
             return "\n".join(lines[idx : min(len(lines), idx + 25)])
     return None
 
 
+def _hash_symbol_source(sym_src: str, *, suffix: str = "") -> str:
+    """Compute a comment- and formatting-tolerant hash of an extracted symbol body.
+
+    Editing comments or blank lines inside/around a symbol does not cause false staleness,
+    while any actual AST/code/literal modification immediately changes the hash.
+    """
+    suf = suffix.casefold()
+    if suf == ".py":
+        try:
+            tree = ast.parse(sym_src)
+            return _sha256_text(ast.unparse(tree))
+        except SyntaxError:
+            pass
+    if suf in _BRACE_SUFFIXES:
+        no_comments = _mask_brace_code(sym_src, suffix=suf, keep_strings=True)
+        normalized = "\n".join(
+            re.sub(r"\s+", " ", ln).strip()
+            for ln in no_comments.splitlines()
+            if ln.strip()
+        )
+        return _sha256_text(normalized)
+    return _sha256_text(sym_src)
+
+
+def get_git_head(repo_root: str | Path) -> str:
+    """Return current git HEAD commit SHA for ``repo_root``, or empty string if not a git repo."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(Path(repo_root).resolve()), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def git_file_changed_since(repo_root: str | Path, commit_sha: str, file_path: str = "") -> bool | None:
+    """Return True if ``file_path`` (or HEAD when empty) drifted from ``commit_sha`` in git."""
+    if not commit_sha:
+        return None
+    root = str(Path(repo_root).resolve())
+    head = get_git_head(root)
+    if not head:
+        return None
+    if not file_path:
+        return not (head.startswith(commit_sha) or commit_sha.startswith(head))
+    try:
+        # Compare commit_sha against current working tree for file_path
+        proc = subprocess.run(
+            ["git", "-C", root, "diff", "--name-only", commit_sha, "--", file_path],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            # Unknown/unreachable commit SHA -> treat as drifted if HEAD differs
+            return not (head.startswith(commit_sha) or commit_sha.startswith(head))
+        return bool(proc.stdout.strip())
+    except Exception:
+        return None
+
+
+def _extract_toml_pkg_version(text: str, target: str, *, file_name: str) -> str | None:
+    # Lockfiles: uv.lock, poetry.lock, Cargo.lock use [[package]] blocks
+    if file_name in {"uv.lock", "poetry.lock", "cargo.lock"}:
+        if tomllib is not None:
+            try:
+                data = tomllib.loads(text)
+                for pkg in data.get("package") or ():
+                    if isinstance(pkg, dict) and str(pkg.get("name") or "").strip().casefold() == target:
+                        ver = str(pkg.get("version") or "").strip()
+                        if ver:
+                            return ver
+            except Exception:
+                pass
+        for block in _LOCK_PKG_BLOCK_RE.findall(text):
+            nm = _TOML_NAME_RE.search(block)
+            vm = _TOML_VER_RE.search(block)
+            if nm and vm and nm.group(1).strip().casefold() == target:
+                return vm.group(1).strip()
+        return None
+
+    # Cargo.toml
+    if file_name == "cargo.toml":
+        if tomllib is not None:
+            try:
+                data = tomllib.loads(text)
+                for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    deps = data.get(sec)
+                    if isinstance(deps, dict):
+                        for k, v in deps.items():
+                            if str(k).casefold() == target:
+                                if isinstance(v, str):
+                                    return v.strip()
+                                if isinstance(v, dict) and v.get("version"):
+                                    return str(v["version"]).strip()
+            except Exception:
+                pass
+        for line in text.splitlines():
+            clean = line.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            m = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*(.+)$', clean)
+            if m and m.group(1).casefold() == target:
+                rhs = m.group(2).strip()
+                if rhs.startswith(("\"", "'")):
+                    return rhs.strip("\"' ")
+                vm = _CARGO_INLINE_VER_RE.search(rhs)
+                if vm:
+                    return vm.group(1).strip()
+        return None
+
+    # pyproject.toml
+    if file_name == "pyproject.toml" and tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+            dep_lists: list[str] = []
+            proj = data.get("project") or {}
+            if isinstance(proj.get("dependencies"), list):
+                dep_lists.extend(str(x) for x in proj["dependencies"])
+            opt = proj.get("optional-dependencies") or {}
+            if isinstance(opt, dict):
+                for vals in opt.values():
+                    if isinstance(vals, list):
+                        dep_lists.extend(str(x) for x in vals)
+            groups = data.get("dependency-groups") or {}
+            if isinstance(groups, dict):
+                for vals in groups.values():
+                    if isinstance(vals, list):
+                        dep_lists.extend(str(x) for x in vals if isinstance(x, str))
+            for spec in dep_lists:
+                m = re.match(r"^\s*([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*((?:==|>=|<=|~=|!=|>|<)[^;\s]+)", spec)
+                if m and m.group(1).casefold() == target:
+                    return m.group(2).strip()
+            poetry = ((data.get("tool") or {}).get("poetry") or {})
+            for sec in ("dependencies", "dev-dependencies"):
+                pdeps = poetry.get(sec)
+                if isinstance(pdeps, dict):
+                    for k, v in pdeps.items():
+                        if str(k).casefold() == target:
+                            if isinstance(v, str):
+                                return v.strip()
+                            if isinstance(v, dict) and v.get("version"):
+                                return str(v["version"]).strip()
+        except Exception:
+            pass
+    return None
+
+
 def extract_package_version(text: str, package_name: str, *, file_path: str = "") -> str | None:
-    """Extract declared version spec for ``package_name`` from package.json, pyproject.toml, or requirements.txt."""
-    if not package_name:
+    """Extract declared/locked version spec for ``package_name`` across major manifests & lockfiles.
+
+    Supports ``package.json``, ``package-lock.json``, ``pyproject.toml``, ``uv.lock``,
+    ``poetry.lock``, ``requirements.txt``, ``go.mod``, ``Cargo.toml``, and ``Cargo.lock``.
+    """
+    if not package_name or not text:
         return None
     target = package_name.strip().casefold()
-    if file_path.endswith(".json"):
+    fname = Path(file_path).name.casefold() if file_path else ""
+
+    if fname == "package-lock.json" or file_path.endswith(".json"):
         try:
             data = json.loads(text)
+            if fname == "package-lock.json" or "packages" in data:
+                pkgs = data.get("packages")
+                if isinstance(pkgs, dict):
+                    for k, meta in pkgs.items():
+                        if not isinstance(meta, dict):
+                            continue
+                        norm_k = str(k).casefold()
+                        if norm_k == f"node_modules/{target}" or norm_k.endswith(f"/node_modules/{target}"):
+                            ver = str(meta.get("version") or "").strip()
+                            if ver:
+                                return ver
             for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
                 deps = data.get(section)
                 if isinstance(deps, dict):
                     for k, v in deps.items():
                         if str(k).casefold() == target:
-                            return str(v).strip()
+                            if isinstance(v, dict) and v.get("version"):
+                                return str(v["version"]).strip()
+                            if isinstance(v, str):
+                                return v.strip()
         except Exception:
             pass
+
+    if fname == "go.mod":
+        for line in text.splitlines():
+            clean = line.split("//", 1)[0].strip()
+            if not clean:
+                continue
+            m = _GO_MOD_LINE_RE.match(clean)
+            if m:
+                mod_path = m.group(1).casefold()
+                if mod_path == target or mod_path.endswith(f"/{target}"):
+                    return m.group(2).strip()
+        return None
+
+    if fname in {"uv.lock", "poetry.lock", "cargo.lock", "cargo.toml", "pyproject.toml"}:
+        res = _extract_toml_pkg_version(text, target, file_name=fname)
+        if res is not None:
+            return res
+
     for line in text.splitlines():
         clean = line.split("#", 1)[0].strip()
         if not clean:
@@ -183,18 +810,27 @@ class CodeAnchor:
 def capture_anchor(
     repo_root: str | Path,
     *,
-    file_path: str | Path,
+    file_path: str | Path = "",
     symbol_name: str = "",
     line_start: int | None = None,
     line_end: int | None = None,
     package_name: str = "",
     commit_sha: str = "",
+    anchor_type: str | None = None,
 ) -> CodeAnchor:
-    """Capture a live content/AST/version hash anchor from ``repo_root``."""
-    rel = normalize_rel_path(file_path)
+    """Capture a live content/AST/version/git-commit hash anchor from ``repo_root``."""
+    rel = normalize_rel_path(file_path) if str(file_path or "").strip() else ""
     full = safe_resolve_under_root(repo_root, rel) if rel else Path(repo_root).resolve()
     text = full.read_text(encoding="utf-8", errors="replace") if (rel and full.is_file()) else ""
+    eff_sha = get_git_head(repo_root) if (commit_sha.upper() == "HEAD" or (anchor_type == "git_commit" and not commit_sha)) else commit_sha
 
+    if anchor_type == "git_commit" or (eff_sha and not rel and not package_name and not symbol_name and line_start is None):
+        return CodeAnchor(
+            file_path=rel,
+            anchor_type="git_commit",
+            content_hash=_sha256_text(text) if text else "",
+            commit_sha=eff_sha,
+        )
     if package_name:
         ver = extract_package_version(text, package_name, file_path=rel) or ""
         return CodeAnchor(
@@ -203,7 +839,7 @@ def capture_anchor(
             symbol_name=package_name,
             version_spec=ver,
             content_hash=_sha256_text(f"{package_name}:{ver}") if ver else "",
-            commit_sha=commit_sha,
+            commit_sha=eff_sha,
         )
     if symbol_name:
         sym_src = extract_symbol_source(text, symbol_name, suffix=full.suffix) if text else None
@@ -211,8 +847,8 @@ def capture_anchor(
             file_path=rel,
             anchor_type="symbol",
             symbol_name=symbol_name,
-            content_hash=_sha256_text(sym_src) if sym_src is not None else "",
-            commit_sha=commit_sha,
+            content_hash=_hash_symbol_source(sym_src, suffix=full.suffix) if sym_src is not None else "",
+            commit_sha=eff_sha,
         )
     if line_start is not None:
         lines = text.splitlines()
@@ -225,13 +861,13 @@ def capture_anchor(
             line_start=s,
             line_end=e,
             content_hash=_sha256_text(snippet) if snippet else "",
-            commit_sha=commit_sha,
+            commit_sha=eff_sha,
         )
     return CodeAnchor(
         file_path=rel,
-        anchor_type="git_commit" if commit_sha and not text else "file",
+        anchor_type="git_commit" if eff_sha and not text else "file",
         content_hash=_sha256_text(text) if text else "",
-        commit_sha=commit_sha,
+        commit_sha=eff_sha,
     )
 
 
@@ -285,7 +921,10 @@ class CodeAnchorManager:
         attached: list[dict] = []
         for raw in anchors:
             anc = CodeAnchor.coerce(raw)
-            if repo_root is not None and not anc.content_hash and anc.file_path:
+            if repo_root is not None and (
+                (not anc.content_hash and anc.file_path)
+                or (anc.anchor_type == "git_commit" and (not anc.commit_sha or anc.commit_sha.upper() == "HEAD"))
+            ):
                 captured = capture_anchor(
                     repo_root,
                     file_path=anc.file_path,
@@ -294,6 +933,7 @@ class CodeAnchorManager:
                     line_end=anc.line_end,
                     package_name=anc.symbol_name if anc.anchor_type == "package_version" else "",
                     commit_sha=anc.commit_sha,
+                    anchor_type=anc.anchor_type,
                 )
                 anc = CodeAnchor(
                     file_path=anc.file_path,
@@ -301,9 +941,9 @@ class CodeAnchorManager:
                     symbol_name=anc.symbol_name,
                     line_start=anc.line_start,
                     line_end=anc.line_end,
-                    content_hash=captured.content_hash,
+                    content_hash=anc.content_hash or captured.content_hash,
                     version_spec=anc.version_spec or captured.version_spec,
-                    commit_sha=anc.commit_sha,
+                    commit_sha=(captured.commit_sha if (not anc.commit_sha or anc.commit_sha.upper() == "HEAD") else anc.commit_sha),
                 )
             aid = f"anc_{uuid.uuid4().hex[:14]}"
             self.store.conn.execute(
@@ -349,6 +989,22 @@ class CodeAnchorManager:
         self.store.conn.commit()
         return attached
 
+    def anchors_for_facts(self, fact_ids: list[str] | tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
+        """Batch fetch code anchors for a small list of fact IDs (O(log N) via idx_fca_fact)."""
+        clean_ids = [str(f) for f in fact_ids if f and not str(f).startswith("turn:")]
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
+        rows = self.store.conn.execute(
+            f"SELECT * FROM fact_code_anchors WHERE fact_id IN ({ph}) ORDER BY created_at ASC",
+            tuple(clean_ids),
+        ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            d = dict(r)
+            grouped.setdefault(d["fact_id"], []).append(d)
+        return grouped
+
     def list_anchors(
         self,
         *,
@@ -383,12 +1039,12 @@ class CodeAnchorManager:
         changed_files: list[str] | tuple[str, ...] | set[str] | None = None,
         file_contents: dict[str, str] | None = None,
         user_id: str = "default",
-        agent_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
         scope_chain: ScopeChain | None = None,
         fact_id: str | None = None,
         timestamp: float | None = None,
     ) -> dict[str, Any]:
-        """Verify anchors against workspace files / changed files and mark drifted facts ``stale``."""
+        """Verify anchors against workspace files / git commits / changed files and mark drifted facts ``stale``."""
         now = time.time() if timestamp is None else float(timestamp)
         anchors = self.list_anchors(
             fact_id=fact_id,
@@ -399,6 +1055,7 @@ class CodeAnchorManager:
         changed_norm = {normalize_rel_path(p) for p in (changed_files or ())}
         content_norm = {normalize_rel_path(k): v for k, v in (file_contents or {}).items()}
         root_path = Path(repo_root) if repo_root is not None else None
+        git_head_cache: str | None = None
 
         by_fact: dict[str, list[dict]] = {}
         for row in anchors:
@@ -412,12 +1069,27 @@ class CodeAnchorManager:
             for row in fact_anchors:
                 drift: str | None = None
                 try:
-                    rel = normalize_rel_path(row["file_path"])
+                    rel = normalize_rel_path(row["file_path"]) if row["file_path"] else ""
                 except ValueError:
                     drift = f"invalid_path:{row['file_path']}"
                     rel = ""
                 atype = row["anchor_type"]
-                if drift is None:
+
+                if drift is None and atype == "git_commit":
+                    if root_path is not None and row["commit_sha"]:
+                        changed = git_file_changed_since(root_path, row["commit_sha"], rel)
+                        if changed is True:
+                            if git_head_cache is None:
+                                git_head_cache = get_git_head(root_path)
+                            short_old = row["commit_sha"][:8]
+                            short_new = (git_head_cache or "dirty")[:8]
+                            if rel:
+                                drift = f"git_commit_changed:{rel}@{short_old}->{short_new}"
+                            else:
+                                drift = f"git_head_changed:{short_old}->{short_new}"
+                    elif rel and rel in changed_norm:
+                        drift = f"file_changed:{rel}"
+                elif drift is None:
                     # Load current file text if available from memory map or repo_root
                     text: str | None = None
                     file_exists = False
@@ -444,10 +1116,11 @@ class CodeAnchorManager:
                             elif row["version_spec"] and cur_ver != row["version_spec"]:
                                 drift = f"package_version_changed:{row['symbol_name']}({row['version_spec']}->{cur_ver})"
                         elif atype == "symbol":
-                            sym_src = extract_symbol_source(text or "", row["symbol_name"], suffix=Path(rel).suffix)
+                            suf = Path(rel).suffix
+                            sym_src = extract_symbol_source(text or "", row["symbol_name"], suffix=suf)
                             if sym_src is None:
                                 drift = f"symbol_removed:{rel}::{row['symbol_name']}"
-                            elif row["content_hash"] and _sha256_text(sym_src) != row["content_hash"]:
+                            elif row["content_hash"] and _hash_symbol_source(sym_src, suffix=suf) != row["content_hash"]:
                                 drift = f"symbol_modified:{rel}::{row['symbol_name']}"
                         elif atype == "line_range" and row["line_start"] is not None:
                             lines = (text or "").splitlines()
@@ -461,7 +1134,7 @@ class CodeAnchorManager:
                         else:
                             if row["content_hash"] and _sha256_text(text or "") != row["content_hash"]:
                                 drift = f"file_modified:{rel}"
-                    elif drift is None and rel in changed_norm:
+                    elif drift is None and rel and rel in changed_norm:
                         # Event-driven change notification without disk inspection
                         drift = f"file_changed:{rel}"
 
