@@ -1,8 +1,10 @@
 """Optional FastEmbed models backed by ONNX Runtime, without Torch imports."""
 
 import os
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+import threading
 
 import numpy as np
 
@@ -14,7 +16,7 @@ from agentmem_core.temporal import competition_terms
 from agentmem_core.textutil import strip_step_tags
 from agentmem_core.vector import normalize_vectors
 
-EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
 
 
@@ -39,28 +41,80 @@ def _create_model(model, component):
 
 
 class OnnxNeuralEmbedder:
-    def __init__(self, model=None, *, batch_size=32):
+    def __init__(self, model=None, *, batch_size=32, max_chars=2400, max_cache_items=16384):
         self.model = model or os.getenv("LOCAL_EMBED_MODEL") or EMBED_MODEL
         self._encoder = _create_model(self.model, "embed")
         self.batch_size = batch_size
+        self.max_chars = int(max_chars)
+        self.max_cache_items = int(max_cache_items)
         self._e5 = "multilingual-e5-" in self.model.casefold()
         self._query_vectors = ContextVar("onnx_query_vectors", default=None)
+        self._text_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     @property
     def model_name(self):
         return f"onnx-fastembed-v1:{self.model}"
 
-    def _encode(self, texts, prefix):
-        inputs = [prefix + text for text in texts] if self._e5 else texts
+    def _run_encoder_batch(self, texts: list[str], prefix: str, *, is_query: bool) -> np.ndarray:
+        if is_query and hasattr(self._encoder, "query_embed") and not self._e5:
+            vecs = list(self._encoder.query_embed(texts, batch_size=self.batch_size))
+        elif (not is_query) and hasattr(self._encoder, "passage_embed") and not self._e5:
+            vecs = list(self._encoder.passage_embed(texts, batch_size=self.batch_size))
+        else:
+            inputs = [prefix + text for text in texts] if self._e5 else texts
+            vecs = list(self._encoder.embed(inputs, batch_size=self.batch_size))
+        return normalize_vectors(vecs)
+
+    def _encode(self, texts, prefix, *, is_query: bool = False):
+        if not texts:
+            return np.empty((0, self._encoder.embedding_size), dtype="<f4")
         try:
-            if not texts:
-                return np.empty((0, self._encoder.embedding_size), dtype="<f4")
-            return normalize_vectors(list(self._encoder.embed(inputs, batch_size=self.batch_size)))
+            # Cap text length to ~512-token window (2,400 chars) so tokenizer doesn't scan huge payloads.
+            capped = [str(t)[: self.max_chars] for t in texts]
+            use_cache = (not is_query) and self.max_cache_items > 0
+            results: list[np.ndarray | None] = [None] * len(capped)
+            missing_map: dict[str, list[int]] = {}
+            if use_cache:
+                with self._cache_lock:
+                    for idx, txt in enumerate(capped):
+                        cached = self._text_cache.get(txt)
+                        if cached is not None:
+                            self._text_cache.move_to_end(txt)
+                            results[idx] = cached
+                        else:
+                            missing_map.setdefault(txt, []).append(idx)
+            else:
+                for idx, txt in enumerate(capped):
+                    missing_map.setdefault(txt, []).append(idx)
+
+            if missing_map:
+                # Length-sort unique texts so every mini-batch has near-uniform sequence length
+                # (avoids O(L^2) self-attention padding waste when mixing short user turns and long outputs).
+                unique_texts = sorted(missing_map.keys(), key=len)
+                vecs = self._run_encoder_batch(unique_texts, prefix, is_query=is_query)
+                if use_cache:
+                    with self._cache_lock:
+                        for txt, vec in zip(unique_texts, vecs):
+                            v = np.asarray(vec, dtype="<f4")
+                            for idx in missing_map[txt]:
+                                results[idx] = v
+                            self._text_cache[txt] = v
+                            self._text_cache.move_to_end(txt)
+                            while len(self._text_cache) > self.max_cache_items:
+                                self._text_cache.popitem(last=False)
+                else:
+                    for txt, vec in zip(unique_texts, vecs):
+                        v = np.asarray(vec, dtype="<f4")
+                        for idx in missing_map[txt]:
+                            results[idx] = v
+
+            return np.vstack(results).astype("<f4", copy=False)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             raise NeuralBackendUnavailableError(f"FastEmbed vector inference failed for {self.model!r}: {exc}") from exc
 
     def encode(self, texts):
-        return self._encode(texts, "passage: ")
+        return self._encode(texts, "passage: ", is_query=False)
 
     @contextmanager
     def cache_query_encodings(self):
@@ -73,10 +127,10 @@ class OnnxNeuralEmbedder:
     def encode_queries(self, texts):
         cache = self._query_vectors.get()
         if cache is None or not isinstance(texts, (list, tuple)) or len(texts) != 1:
-            return self._encode(texts, "query: ")
+            return self._encode(texts, "query: ", is_query=True)
         query = texts[0]
         if query not in cache:
-            cache[query] = self._encode(texts, "query: ")
+            cache[query] = self._encode(texts, "query: ", is_query=True)
         return cache[query].copy()
 
 

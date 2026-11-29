@@ -105,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llm-model", type=str, default=None, help="OpenAI-compatible reader model (omit for offline deterministic)")
     parser.add_argument("--extractor-model", type=str, default=None, help="Separate fact extractor model (explicitly recorded in provenance)")
     parser.add_argument("--judge-model", type=str, default=None, help="OpenAI-compatible judge model (omit for deterministic-v1)")
+    parser.add_argument("--embedder", type=str, default=None, help="Embedder spec: hash (default), onnx, bge, auto, or onnx:<model>")
     parser.add_argument("--consolidate", action="store_true", help="Run consolidation/dreaming before QA")
     parser.add_argument("--token-budget", type=int, default=None)
     parser.add_argument("--out", type=Path, required=True, help="Output JSON report path")
@@ -165,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                         split=args.split,
                         dev_ratio=dev_ratio,
                         protocol_path=args.protocol if args.protocol.is_file() else None,
+                        embedder_spec=args.embedder,
                     )
                 elif bench == "locomo":
                     rep = run_locomo_qa(
@@ -181,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
                         split=args.split,
                         dev_ratio=dev_ratio,
                         protocol_path=args.protocol if args.protocol.is_file() else None,
+                        embedder_spec=args.embedder,
                     )
                 else:
                     rep = run_membench_qa(
@@ -193,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
                         judge_model=args.judge_model,
                         consolidate=args.consolidate,
                         token_budget=eff_budget,
+                        embedder_spec=args.embedder,
                     )
                 seed_reps.append(rep)
                 for item in rep["items"]:

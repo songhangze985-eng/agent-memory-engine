@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import re
 from typing import Literal
 
 from agentmem_core.assembler import assemble_context
@@ -14,6 +15,12 @@ from agentmem_core.core.supersede import SlotSupersedeTracker
 from agentmem_core.textutil import estimate_tokens, strip_step_tags
 from agentmem_core.views.profile import ProfileView
 from agentmem_core.views.vfs import VFSView
+
+_ANAPHORA_CUE = re.compile(
+    r"\b(?:it|that|this|those|these|one|ones|same|yes|yeah|yep|sure|he|she|they|him|her|them|there|too|either|instead)\b|"
+    r"那个|这个|它|他|她|他们|是的|对的|也是|一样",
+    re.I,
+)
 
 
 def _apply_stale_policy(ranked: list[dict], policy: str) -> tuple[list[dict], list[str]]:
@@ -255,6 +262,74 @@ def unified_assemble(
         items.append(ep_item)
         evidence_map[ev_id] = ep_item
         total_tokens += cost
+
+    # Adaptive same-session turn_id +- 1 neighbor context expansion (bridges short/anaphoric replies & multi-hop context)
+    if (
+        hasattr(store, "get_turn_window")
+        and items
+        and (qplan is None or (not qplan.identifiers and not qplan.versions))
+        and total_tokens + outline_header_tokens + 48 < token_budget
+    ):
+        complex_need = bool(
+            qplan is not None
+            and (
+                qplan.is_multi_hop_query
+                or qplan.is_aggregate_query
+                or (qplan.parsed or {}).get("preference_query")
+            )
+        )
+        anchor_tids: list[int] = []
+        for item in items[:5]:
+            tids_for_item = item.get("source_turn_ids") or ([item["turn_id"]] if item.get("turn_id") else [])
+            if not tids_for_item:
+                continue
+            txt = strip_step_tags(item.get("plain") or item.get("text") or "").strip()
+            if complex_need or len(txt) < 160 or _ANAPHORA_CUE.search(txt):
+                tid0 = int(tids_for_item[0])
+                if tid0 not in anchor_tids:
+                    anchor_tids.append(tid0)
+                if len(anchor_tids) >= 3:
+                    break
+        if anchor_tids:
+            nb_rows = store.get_turn_window(anchor_tids, 1, user_id, agent_id, by_id=True, session_id=session_id)
+            nb_added = 0
+            for nb in nb_rows:
+                ntid = int(nb["turn_id"])
+                if ntid in seen_turns or nb.get("role") == "system":
+                    continue
+                ntext = strip_step_tags(nb.get("text") or "").strip()
+                if not ntext:
+                    continue
+                sp = nb.get("speaker") or nb.get("role") or "user"
+                snippet = f"[Context Neighbor Turn {ntid} ({sp})] {ntext}"
+                cost = estimate_tokens(snippet) + 1
+                if total_tokens + outline_header_tokens + cost > token_budget:
+                    continue
+                extra_snippets.append(snippet)
+                seen_turns.add(ntid)
+                evidence_turn_ids.append(ntid)
+                ev_id = f"turn:{ntid}"
+                nb_item = {
+                    "id": ev_id,
+                    "turn_id": ntid,
+                    "kind": "episode_turn",
+                    "session_id": nb.get("session_id"),
+                    "speaker": sp,
+                    "role": nb.get("role", "user"),
+                    "plain": ntext,
+                    "text": ntext,
+                    "source_turn_ids": [ntid],
+                    "event_time_start": float(nb.get("event_ts") or 0.0),
+                    "mention_time": float(nb.get("mention_time") if nb.get("mention_time") is not None else (nb.get("event_ts") or 0.0)),
+                    "evidence_id": ev_id,
+                    "neighbor_context": True,
+                }
+                items.append(nb_item)
+                evidence_map[ev_id] = nb_item
+                total_tokens += cost
+                nb_added += 1
+                if nb_added >= 4:
+                    break
 
     parts = [p for p in (outline_header, dynamic, "\n".join(extra_snippets)) if p]
     final_dynamic = "\n\n".join(parts)

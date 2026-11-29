@@ -40,24 +40,24 @@ _FLAVOR_CUES: tuple[tuple[str, re.Pattern], ...] = (
 )
 
 _GENRE_CUES: tuple[tuple[str, re.Pattern], ...] = (
-    ("Action and Adventure", re.compile(r"\b(?:action|adventure|thrilling|fugitive|robin\s+hood|chase|hero|battle|spy|mission|superhero|mcu|marvel|star\s+wars)\b", re.I)),
-    ("Western", re.compile(r"\b(?:western|cowboy|frontier|tombstone|outlaw|sheriff|saloon|gunfight)\b", re.I)),
+    ("Action and Adventure", re.compile(r"\b(?:action|adventure|thrilling|chase|hero|battle|spy|mission|superhero)\b", re.I)),
+    ("Western", re.compile(r"\b(?:western|cowboy|frontier|outlaw|sheriff|saloon)\b", re.I)),
     ("Sci-Fi", re.compile(r"\b(?:sci-fi|science\s+fiction|space|alien|future|robot|cyber|galaxy|time\s+travel|dystopian)\b", re.I)),
     ("Horror", re.compile(r"\b(?:horror|scary|ghost|haunted|vampire|zombie|terrifying|nightmare)\b", re.I)),
     ("Comedy and Humor", re.compile(r"\b(?:comedy|humor|humorous|funny|hilarious|laugh|satire|wit|witty)\b", re.I)),
     ("Drama", re.compile(r"\b(?:drama|dramatic|emotional|heartache|tragic|poignant|character-driven)\b", re.I)),
     ("Documentary", re.compile(r"\b(?:documentary|non-fiction|real-life|true\s+story|historical\s+footage)\b", re.I)),
     ("Musical", re.compile(r"\b(?:musical|broadway|singing|soundtrack|opera|dance\s+numbers)\b", re.I)),
-    ("Children and Family", re.compile(r"\b(?:children|kids|family-friendly|animated|pixar|disney|fairy\s+tale)\b", re.I)),
+    ("Children and Family", re.compile(r"\b(?:children|kids|family-friendly|animated|fairy\s+tale)\b", re.I)),
     ("Detective and Mystery", re.compile(r"\b(?:detective|mystery|crime|murder|whodunit|investigat|sleuth|clues|thriller|suspense)\b", re.I)),
-    ("Health & Fitness", re.compile(r"\b(?:health|fitness|diet|body|workout|exercise|nutrition|atkins|wellness|weight|running|yoga)\b", re.I)),
-    ("Medical", re.compile(r"\b(?:medical|medicine|neurolog|clinical|doctor|patient|hospital|diagnosis|anthropologist\s+on\s+mars|disease|brain)\b", re.I)),
-    ("Psychology and Self-Help", re.compile(r"\b(?:psychology|psychological|self-help|mindset|mental|therapy|habits|creativity|reclaiming|emotional\s+intelligence)\b", re.I)),
-    ("Juvenile Nonfiction", re.compile(r"\b(?:teenage|teen|youth|young\s+adult|quit\s+school|high\s+school|growing\s+up|adolescent)\b", re.I)),
-    ("Domestic and American Fiction", re.compile(r"\b(?:domestic|marriage|family\s+life|sense\s+and\s+sensibility|heartburn|american\s+fiction|small\s+town|cave\s+bear|different\s+seasons)\b", re.I)),
+    ("Health & Fitness", re.compile(r"\b(?:health|fitness|diet|body|workout|exercise|nutrition|wellness|weight|running|yoga)\b", re.I)),
+    ("Medical", re.compile(r"\b(?:medical|medicine|neurolog|clinical|doctor|patient|hospital|diagnosis|disease|brain)\b", re.I)),
+    ("Psychology and Self-Help", re.compile(r"\b(?:psychology|psychological|self-help|mindset|mental|therapy|habits|creativity|emotional\s+intelligence)\b", re.I)),
+    ("Juvenile Nonfiction", re.compile(r"\b(?:teenage|teen|youth|young\s+adult|high\s+school|growing\s+up|adolescent)\b", re.I)),
+    ("Domestic and Literary Fiction", re.compile(r"\b(?:domestic|marriage|family\s+life|literary\s+fiction|novel|small\s+town)\b", re.I)),
     ("Cooking", re.compile(r"\b(?:cooking|cookbook|recipe|baking|chef|kitchen|culinary)\b", re.I)),
-    ("History and Biography", re.compile(r"\b(?:history|historical|biography|memoir|war|empire|ancient|century|prehistory)\b", re.I)),
-    ("Political Science and Public Affairs", re.compile(r"\b(?:political|politics|government|policy|public\s+administration|public\s+affairs|election|senate|civic|democracy)\b", re.I)),
+    ("History and Biography", re.compile(r"\b(?:history|historical|biography|memoir|war|empire|ancient|century)\b", re.I)),
+    ("Political Science and Public Affairs", re.compile(r"\b(?:political|politics|government|policy|public\s+administration|public\s+affairs|election|civic|democracy)\b", re.I)),
 )
 
 # Grounded geographic knowledge (city/landmark -> state/country) for open-domain spatial beliefs

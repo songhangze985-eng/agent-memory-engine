@@ -90,7 +90,79 @@ class QueryPlan:
     exclude_superseded: bool = True
     allow_recency_tiebreak: bool = False
     profile_name: str = "conversational"
+    sub_queries: tuple[str, ...] = ()
+    expanded_terms: tuple[str, ...] = ()
+    used_llm_planner: bool = False
     extra: dict = field(default_factory=dict)
+
+
+_LLM_PLANNER_PROMPT = """You are a memory retrieval query planner. Decompose or rewrite the user's question to maximize recall over past conversation logs.
+Rules:
+1. Emit at most 3 concise retrieval sub_queries (English/Chinese as appropriate) covering distinct entities, facets, or implicit preference cues.
+2. Emit at most 6 expanded_terms (synonyms / hypernyms / concrete examples implied by the question).
+3. Set is_update=true if asking for the latest changed state; set is_historical=true if asking about an earlier past state.
+4. Reply ONLY with compact JSON:
+{{"sub_queries": ["..."], "expanded_terms": ["..."], "is_update": false, "is_historical": false}}
+
+Reference Date: {reference_date}
+Question: {query}
+"""
+
+
+def needs_llm_planner(plan: QueryPlan) -> bool:
+    """Complexity gate: trigger LLM Planner ONLY on complex non-exact queries."""
+    if plan.identifiers or plan.versions:
+        return False
+    return bool(
+        plan.is_multi_hop_query
+        or plan.is_aggregate_query
+        or plan.is_update_query
+        or plan.is_temporal
+        or (plan.parsed or {}).get("preference_query")
+    )
+
+
+def plan_with_llm_if_needed(
+    plan: QueryPlan,
+    llm,
+    *,
+    reference_time: float | None = None,
+) -> QueryPlan:
+    """Optionally consume 1 LLM call (within G4 Question budget <= 2) to enrich complex QueryPlans.
+
+    Deterministic 0-LLM fallback when ``llm`` is None / MockLLMClient or when the query is simple single-hop.
+    """
+    from dataclasses import replace
+    from agentmem_core.chrono import date_iso
+    from agentmem_core.llm import FatalLLMError, MockLLMClient, loads_json_object
+
+    if llm is None or isinstance(llm, MockLLMClient) or not needs_llm_planner(plan):
+        return plan
+
+    ref_date = date_iso(reference_time) if reference_time is not None else "unknown"
+    prompt = _LLM_PLANNER_PROMPT.format(reference_date=ref_date or "unknown", query=plan.query)
+    try:
+        raw = llm.complete(prompt)
+        data = loads_json_object(raw)
+    except FatalLLMError:
+        raise
+    except Exception:
+        return plan
+
+    raw_subs = [str(s).strip() for s in (data.get("sub_queries") or ()) if str(s).strip()]
+    sub_queries = tuple(dict.fromkeys(s for s in raw_subs if s.casefold() != plan.query.strip().casefold()))[:3]
+    expanded = tuple(dict.fromkeys(str(t).strip() for t in (data.get("expanded_terms") or ()) if str(t).strip()))[:6]
+    is_hist = bool(plan.is_historical or data.get("is_historical"))
+    is_upd = bool(plan.is_update_query or data.get("is_update")) and not is_hist
+    return replace(
+        plan,
+        sub_queries=sub_queries,
+        expanded_terms=expanded,
+        is_historical=is_hist,
+        is_update_query=is_upd,
+        exclude_superseded=not is_hist and not plan.change_direction_ask,
+        used_llm_planner=True,
+    )
 
 
 def build_query_plan(

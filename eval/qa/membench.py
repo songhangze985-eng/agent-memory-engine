@@ -53,7 +53,7 @@ def _parse_membench_item(item: dict) -> tuple[list[Turn], QAItem]:
 
 
 def _worker(args):
-    turns, qa, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config = args
+    turns, qa, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config, embedder_spec = args
     # MemBench trajectories are step-level trajectories; v2_session_md maps to step-level turns here
     effective_engine = "v2_turn_md" if engine_kind == "v2_session_md" else engine_kind
     return evaluate_group_qa(
@@ -65,6 +65,7 @@ def _worker(args):
         consolidate=consolidate,
         token_budget=token_budget,
         recall_config=recall_config,
+        embedder_spec=embedder_spec,
     )
 
 
@@ -80,23 +81,31 @@ def run_membench_qa(
     consolidate: bool = False,
     token_budget: int = 2048,
     recall_config=None,
+    embedder_spec: str | None = None,
 ) -> dict[str, Any]:
     raw_items, missing = sample_membench_items(data_dir, seed, per_category)
     tasks = []
     for item in raw_items:
         turns, qa = _parse_membench_item(item)
-        tasks.append((turns, qa, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config))
+        tasks.append((turns, qa, engine_kind, llm_model, judge_model, consolidate, token_budget, recall_config, embedder_spec))
 
-    if workers <= 1:
+    eff_workers = 1 if (embedder_spec and embedder_spec not in {"hash", "tfidf", "default", "offline"}) else workers
+    if eff_workers <= 1:
         nested = [_worker(t) for t in tasks]
     else:
-        with ProcessPoolExecutor(workers) as pool:
+        with ProcessPoolExecutor(eff_workers) as pool:
             nested = list(pool.map(_worker, tasks))
     items = [r for batch in nested for r in batch]
 
+    if embedder_spec:
+        from agentmem_core.embeddings import resolve_embedder
+
+        embedder_name = getattr(resolve_embedder(embedder_spec), "model_name", str(embedder_spec))
+    else:
+        embedder_name = "HashedTfidfEmbedder"
     prov = build_provenance(
         engine=engine_kind,
-        embedder="HashedTfidfEmbedder",
+        embedder=embedder_name,
         reranker="CalibratedLocalReranker" if engine_kind not in {"v2_session_md", "v2_turn_md"} else "VFS_W_verified_x_W_recency",
         llm=f"llm:{llm_model}" if llm_model else "MockLLMClient/DeterministicReader",
         judge="exact-mcq-match",

@@ -122,7 +122,18 @@ class EpisodeLog:
                 occ_ts = occurrence_start
         if not idx_str or (embedder is None and vector is None):
             return
-        raw_vec = vector if vector is not None else embedder.encode([idx_str])[0]
+        from agentmem_core.embeddings import is_neural_embedder
+
+        if vector is not None:
+            raw_vec = vector
+        else:
+            if is_neural_embedder(embedder):
+                sp = speaker.strip() if (speaker and speaker.strip().casefold() not in _GENERIC_SPEAKERS) else ""
+                clean_raw = strip_step_tags(text or "").strip()
+                vec_text = f"{sp}: {clean_raw}" if sp and not clean_raw.casefold().startswith(sp.casefold() + ":") else clean_raw
+            else:
+                vec_text = idx_str
+            raw_vec = embedder.encode([vec_text])[0]
         model_name = getattr(embedder, "model_name", "") if embedder is not None else ""
         eff_scope = scope_key or (f"user:{user_id}" if user_id else "global")
         self.store.upsert_vector(
@@ -257,8 +268,12 @@ class EpisodeLog:
             ]
         vec_hits: list[dict] = []
         model_name = getattr(embedder, "model_name", "") if embedder is not None else ""
+        from agentmem_core.embeddings import encode_query_vector, is_neural_embedder
+
+        neural_mode = is_neural_embedder(embedder)
         if embedder is not None and q_ext:
-            q_vec = np.asarray(embedder.encode([q_ext])[0], dtype=np.float32)
+            vec_query = (query or "").strip() if neural_mode else q_ext
+            q_vec = encode_query_vector(embedder, vec_query)
             vec_hits = self.search_vectors(
                 q_vec,
                 user_id=user_id,
@@ -288,11 +303,12 @@ class EpisodeLog:
             entry.setdefault("scope_key", default_scope)
             by_tid[tid] = entry
 
+        w_vec = 1.35 if neural_mode else 1.0
         for rank, h in enumerate(vec_hits, start=1):
             if h.get("role") == "system":
                 continue
             tid = int(h["turn_id"])
-            scores[tid] = scores.get(tid, 0.0) + 1.0 / (rrf_k + rank)
+            scores[tid] = scores.get(tid, 0.0) + w_vec / (rrf_k + rank)
             vec_ranks[tid] = rank
             if tid not in by_tid:
                 by_tid[tid] = dict(h)

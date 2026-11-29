@@ -115,6 +115,7 @@ def ingest_conversational_turn(
     valid_from: float | str | None = None,
     metadata: dict | None = None,
     redact_secrets: bool | None = None,
+    precomputed_vector=None,
 ) -> dict:
     """Raw-First conversational ingest track: 0 LLM, <1ms, zero rewriting, O(1) exact dedup."""
     mention = parse_session_clock(mention_time)
@@ -249,6 +250,19 @@ def ingest_conversational_turn(
                         (slot_ts, turn_id, old_tid),
                     )
                     superseded_ids.append(f"turn:{old_tid}")
+            # Mark any beliefs derived from superseded source turns as stale automatically
+            if superseded_ids:
+                old_tids = [int(s.split(":", 1)[1]) for s in superseded_ids]
+                derived_map = engine.store.facts_for_turn_ids(old_tids, user_id=user_id, agent_id=agent_id, include_superseded=False)
+                stale_rule_ids = sorted({rid for rids in derived_map.values() for rid in rids})
+                for rid in stale_rule_ids:
+                    engine.store.conn.execute(
+                        """UPDATE memory_rules
+                           SET staleness_status='stale', stale_reason='source_turn_superseded',
+                               stale_detected_at=?, is_stale=1, updated_at=?
+                           WHERE id=? AND kind='belief' AND user_id=? AND agent_id=?""",
+                        (now, now, rid, user_id, agent_id),
+                    )
 
         # Deterministic exact_identifiers + 8-type versions + lightweight entity keys (0 LLM!)
         mem_id = f"turn:{turn_id}"
@@ -274,6 +288,7 @@ def ingest_conversational_turn(
             turn_id,
             raw_text,
             embedder=getattr(engine.store, "embedder", None),
+            vector=precomputed_vector,
             user_id=user_id,
             agent_id=agent_id,
             session_id=session_id,

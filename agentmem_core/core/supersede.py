@@ -43,6 +43,12 @@ _SLOT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("favorite", re.compile(r"\bmy\s+(?:new\s+|current\s+)?favorite\s+([a-z]{3,20})\s+is\s+([A-Za-z0-9\s'&-]{2,40}?)(?=[.,;!?\n]|$)", re.I)),
     ("budget", re.compile(r"(?:预算(?:改为|调整为|是|为)|budget\s+(?:is|now|updated\s+to|changed\s+to))\s*\$?\s*(\d[\d,.]*)", re.I)),
     ("schedule", re.compile(r"\b(?:moved|rescheduled|changed)\s+(?:the\s+|my\s+)?([a-z\s]{3,24}?)\s+to\s+([A-Za-z0-9:\s,]{2,28}?)(?=[.,;!?\n]|$)", re.I)),
+    ("role_title", re.compile(r"\b(?:promoted\s+to|now\s+(?:a|an|the)\s+|became\s+(?:a|an|the)\s+)([A-Za-z][A-Za-z0-9\s/-]{2,36}?)(?=[.,;!?\n]|$|\s+(?:at|in|on|last|this|since))", re.I)),
+    ("role_title", re.compile(r"(?:晋升为|升职为|现在职位是|岗位改成)([\u4e00-\u9fa5A-Za-z0-9\s/-]{2,24})")),
+    ("possessive_attr", re.compile(r"\bmy\s+(?:new\s+|current\s+|updated\s+)?([a-z][a-z\s_-]{2,22}?)\s+is\s+(?:now\s+)?([A-Za-z0-9$€£¥][A-Za-z0-9\s.$€£¥'&/-]{1,36}?)(?=[.,;!?\n]|$)", re.I)),
+    ("possessive_attr", re.compile(r"(?:我的|目前)([\u4e00-\u9fa5A-Za-z0-9]{2,12})(?:换成了|改成了|升级为|现在是)([\u4e00-\u9fa5A-Za-z0-9._\s-]{2,24})")),
+    ("metric_update", re.compile(rf"\b(?:increased|decreased|raised|lowered|updated|changed)\s+(?:my\s+|the\s+)?([a-z][a-z\s_-]{{2,22}}?)\s+(?:from\s+[^.,;!?]{{1,20}}\s+)?to\s+\$?({_NUM_EXPR}(?:\s*[a-zA-Z%]+)?)\b", re.I)),
+    ("vehicle_device", re.compile(r"\b(?:sold\s+my\s+[^.,;!?]{2,28}\s+and\s+(?:bought|got)|replaced\s+my\s+[^.,;!?]{2,28}\s+with|upgraded\s+my\s+([a-z]{3,16})\s+to)\s+(?:a\s+|an\s+|the\s+)?([A-Za-z0-9][A-Za-z0-9\s-]{2,32}?)(?=[.,;!?\n]|$)", re.I)),
 )
 
 # High-precision personal countable-state update template ("watched 4 MCU films", "tried four different Korean restaurants")
@@ -153,6 +159,19 @@ def extract_state_slot(text: str, speaker: str | None = None) -> ExtractedSlot |
         if kind == "coffee_limit":
             num = _parse_num(m.group(1))
             return ExtractedSlot(f"{subj}:coffee_limit", str(num or m.group(1)), numeric_value=num)
+        if kind in {"possessive_attr", "metric_update"}:
+            attr_stems = sorted(stem_terms(m.group(1)))[:2]
+            if not attr_stems:
+                continue
+            attr = "_".join(attr_stems)
+            val = m.group(2).strip().casefold()
+            if val in {"a", "an", "the", "good", "bad", "great", "nice", "fine", "okay", "ok"}:
+                continue
+            return ExtractedSlot(f"{subj}:attr:{attr}", val, numeric_value=_parse_num(val.split()[0]))
+        if kind == "vehicle_device":
+            cat = "_".join(sorted(stem_terms(m.group(1)))[:1]) if m.group(1) else "item"
+            val = m.group(2).strip().casefold()
+            return ExtractedSlot(f"{subj}:owned:{cat}", val)
         val = m.group(1).strip().casefold()
         return ExtractedSlot(f"{subj}:{kind}", val, numeric_value=_parse_num(val))
 

@@ -111,3 +111,79 @@ class HashingEmbedder:
 
 def re_space(text: str) -> str:
     return "".join((text or "").lower().split())
+
+
+_EMBEDDER_SINGLETONS: dict[tuple[str, str], object] = {}
+
+
+def is_neural_embedder(embedder) -> bool:
+    """Return True when ``embedder`` is a real dense semantic embedder (not lexical bag-of-words)."""
+    if embedder is None:
+        return False
+    return not isinstance(embedder, (HashedTfidfEmbedder, HashingEmbedder))
+
+
+def encode_query_vector(embedder, text: str) -> np.ndarray:
+    """Encode a query using ``encode_queries`` when supported (asymmetric E5/BGE), else ``encode``."""
+    if hasattr(embedder, "encode_queries"):
+        return np.asarray(embedder.encode_queries([text])[0], dtype=np.float32)
+    return np.asarray(embedder.encode([text])[0], dtype=np.float32)
+
+
+def resolve_embedder(vector=None, *, auto_neural: bool = False):
+    """Tiered embedder resolver: explicit -> API (env) -> local ONNX (fastembed) -> local Torch -> HashedTfidfEmbedder.
+
+    Passing ``vector=None`` with ``auto_neural=False`` (default) checks ``AGENTMEM_EMBEDDER`` env var
+    and otherwise returns lightweight zero-dependency ``HashedTfidfEmbedder`` for instant cold-start.
+    Passing ``vector="auto"`` / ``"onnx"`` / ``"bge"`` / ``"neural"`` / ``"openai"`` or setting
+    ``AGENTMEM_EMBEDDER=auto`` activates automatic tiered resolution with safe zero-crash fallback.
+    """
+    if vector is not None and hasattr(vector, "encode") and hasattr(vector, "model_name"):
+        return vector
+
+    mode = str(vector if isinstance(vector, str) else os.getenv("AGENTMEM_EMBEDDER", "")).strip().casefold()
+    if not mode and auto_neural:
+        mode = "auto"
+    if not mode or mode in {"hash", "tfidf", "default", "offline"}:
+        return HashedTfidfEmbedder()
+
+    # 1. Remote OpenAI-compatible Embeddings API
+    if mode in {"auto", "openai", "api"}:
+        api_emb = OpenAICompatibleEmbedder.from_env()
+        if api_emb is not None:
+            return api_emb
+        if mode in {"openai", "api"}:
+            return HashedTfidfEmbedder()
+
+    # 2. Local ONNX via fastembed (BAAI/bge-small-en-v1.5 or LOCAL_EMBED_MODEL)
+    if mode in {"auto", "onnx", "bge", "fastembed"} or mode.startswith(("onnx:", "bge:")):
+        explicit_model = mode.split(":", 1)[1].strip() if ":" in mode else (os.getenv("LOCAL_EMBED_MODEL") or "BAAI/bge-small-en-v1.5")
+        cache_key = ("onnx", explicit_model)
+        if cache_key in _EMBEDDER_SINGLETONS:
+            return _EMBEDDER_SINGLETONS[cache_key]
+        try:
+            from agentmem_core.neural_onnx import OnnxNeuralEmbedder
+
+            emb = OnnxNeuralEmbedder(model=explicit_model)
+            _EMBEDDER_SINGLETONS[cache_key] = emb
+            return emb
+        except Exception:
+            if mode in {"onnx", "bge", "fastembed"} or mode.startswith(("onnx:", "bge:")):
+                return HashedTfidfEmbedder()
+
+    # 3. Local SentenceTransformers (Torch)
+    if mode in {"auto", "neural", "torch"} or mode.startswith("neural:"):
+        explicit_model = mode.split(":", 1)[1].strip() if ":" in mode else (os.getenv("LOCAL_EMBED_MODEL") or "intfloat/multilingual-e5-small")
+        cache_key = ("torch", explicit_model)
+        if cache_key in _EMBEDDER_SINGLETONS:
+            return _EMBEDDER_SINGLETONS[cache_key]
+        try:
+            from agentmem_core.neural import LocalNeuralEmbedder
+
+            emb = LocalNeuralEmbedder(model=explicit_model)
+            _EMBEDDER_SINGLETONS[cache_key] = emb
+            return emb
+        except Exception:
+            pass
+
+    return HashedTfidfEmbedder()
