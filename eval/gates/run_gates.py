@@ -6,6 +6,7 @@ import json
 import time
 from pathlib import Path
 
+from eval.gates.abstention import check_abstention_gate
 from eval.gates.chrono import check_chrono_gate
 from eval.gates.exact import check_exact_gate
 from eval.gates.stress import check_stress_gate
@@ -20,6 +21,7 @@ def run_all_gates(*, seed: int = 42, include_long_horizon: bool = True) -> dict:
         check_version_gate(),
         check_chrono_gate(),
         check_stress_gate(seed=seed, include_long_horizon=include_long_horizon),
+        check_abstention_gate(seed=seed),
     ]
     all_passed = all(g["passed"] for g in gates)
     return {

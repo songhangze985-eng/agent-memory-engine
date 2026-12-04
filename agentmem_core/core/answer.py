@@ -47,6 +47,208 @@ _OR_SPLIT_FIRST = re.compile(r"(?:first|earlier|last|recently)\s*[,:]?\s*(.+?)\s
 _BETWEEN_SPLIT = re.compile(r"\bbetween\s+(?:the\s+day\s+)?(.+?)\s+and\s+(?:the\s+day\s+)?(.+?)[\?？]?$", re.I)
 _SINCE_WHEN_SPLIT = re.compile(r"\bsince\s+(.+?)\s+when\s+(.+?)[\?？]?$", re.I)
 
+# Evidence-support & abstention verification patterns (prevent hallucinating on missing/mismatched evidence)
+_ENTITY_PHRASE_RE = re.compile(r"\b([A-Z][a-zA-Z0-9'-]+(?:\s+[A-Z][a-zA-Z0-9'-]+)+)\b")
+_LEADING_Q_CAPS = frozenset({
+    "What", "Where", "When", "Which", "Who", "Whom", "Whose", "Why", "How",
+    "Did", "Do", "Does", "Have", "Has", "Had", "Is", "Are", "Was", "Were", "Can", "Could", "Would", "Should",
+    "In", "On", "At", "After", "Before", "During", "For", "From", "To", "Of", "The", "A", "An", "My", "I",
+    "Tell", "Please", "Give", "Show", "List", "Compare",
+})
+_DATE_PROPER_WORDS = frozenset({
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    "Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept", "Oct", "Nov", "Dec",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+})
+_GENERIC_FRAME_RAW = (
+    "name", "names", "time", "day", "days", "date", "year", "years", "month", "months",
+    "week", "weeks", "hour", "hours", "minute", "minutes", "second", "seconds",
+    "long", "many", "much", "total", "number", "amount", "count",
+    "thing", "things", "kind", "type", "way", "place", "event", "item",
+    "party", "gift", "present", "birthday", "anniversary",
+    "start", "finish", "made", "make", "get", "got", "went",
+    "use", "used", "take", "took", "give", "gave", "put", "keep", "kept",
+    "new", "old", "last", "first", "next", "current", "recent", "every", "each",
+    "favorite", "favourite", "prefer", "like", "love", "want", "need", "think", "plan",
+    "discussion", "rehearsal", "workshop", "commute", "meeting", "calendar",
+    "choose", "chose", "chosen", "recommend", "recommended", "recommendation",
+    "send", "sent", "leave", "left", "added", "add",
+)
+_GENERIC_FRAME_STEMS = frozenset({light_stem(w) for w in _GENERIC_FRAME_RAW} | set(_GENERIC_FRAME_RAW))
+_POSSESSIVE_TARGET_RE = re.compile(
+    r"\b(?:my|his|her|their|our)\s+(?:(?:new|old|current|first|last|other|little|elder|younger)\s+)?"
+    r"([a-z]{2,20})(?:'s)?\b",
+    re.I,
+)
+_POSSESSIVE_GENERIC = frozenset({
+    "name", "life", "time", "day", "date", "way", "opinion", "mind", "favorit", "favorite",
+    "current", "first", "last", "next", "new", "old", "own", "self", "best", "plan", "goal",
+    "trip", "visit", "stay", "work", "job", "place", "room", "house", "home", "area",
+    "experi", "experience", "memory", "question", "answer", "list", "schedule", "routine",
+    "application", "attendance", "start", "limit", "budget", "preference", "preferences",
+})
+_TARGET_SYNONYMS: dict[str, frozenset[str]] = {
+    "dad": frozenset({"dad", "father", "papa"}),
+    "father": frozenset({"dad", "father", "papa"}),
+    "mom": frozenset({"mom", "mother", "mama", "mum"}),
+    "mother": frozenset({"mom", "mother", "mama", "mum"}),
+    "film": frozenset({"film", "movi", "movie", "cinema"}),
+    "movi": frozenset({"film", "movi", "movie", "cinema"}),
+    "movie": frozenset({"film", "movi", "movie", "cinema"}),
+    "bike": frozenset({"bike", "bicycl", "bicycle", "cycl"}),
+    "car": frozenset({"car", "vehicl", "vehicle", "auto", "sedan", "suv", "truck"}),
+    "dog": frozenset({"dog", "puppi", "puppy", "hound"}),
+    "cat": frozenset({"cat", "kitten", "felin"}),
+    "kid": frozenset({"kid", "child", "children", "son", "daughter"}),
+    "spouse": frozenset({"spous", "spouse", "wife", "husband", "partner"}),
+    "wife": frozenset({"wife", "spous", "spouse"}),
+    "husband": frozenset({"husband", "spous", "spouse"}),
+    "leave": frozenset({"leav", "leave", "left"}),
+    "left": frozenset({"leav", "leave", "left"}),
+    "choose": frozenset({"choos", "choose", "chose", "chosen", "pick", "picked"}),
+    "chose": frozenset({"choos", "choose", "chose", "chosen", "pick", "picked"}),
+    "send": frozenset({"send", "sent"}),
+    "sent": frozenset({"send", "sent"}),
+    "buy": frozenset({"buy", "bought", "purchas", "purchase"}),
+    "bought": frozenset({"buy", "bought", "purchas", "purchase"}),
+    "give": frozenset({"giv", "give", "gave", "given"}),
+    "gave": frozenset({"giv", "give", "gave", "given"}),
+    "bake": frozenset({"bak", "bake", "baked", "made", "make"}),
+}
+
+
+def _stem_matches_set(st: str, evidence_stems: set[str]) -> bool:
+    """Check morphological, synonym, or category match of a single query stem against ``evidence_stems``."""
+    if st in evidence_stems:
+        return True
+    base_no_e = st[:-1] if len(st) > 3 and st.endswith("e") else st
+    if base_no_e in evidence_stems or (st + "e") in evidence_stems:
+        return True
+    if any(ev[:-1] == st for ev in evidence_stems if len(ev) > 3 and ev.endswith("e")):
+        return True
+    expanded = expand_category_stems({st}) | _TARGET_SYNONYMS.get(st, frozenset()) | _TARGET_SYNONYMS.get(base_no_e, frozenset())
+    return bool(expanded & evidence_stems)
+_PAST_ONLY_STATE_RE = re.compile(
+    r"\b(?:used\s+to\s+be|formerly|previously\s+was|no\s+longer\s+(?:is|serves?|works?))\b|以前是|曾经是|原本是|不再是",
+    re.I,
+)
+_CURRENT_ASK_RE = re.compile(r"\b(?:current|currently|right\s+now)\b|目前|现在|当前", re.I)
+_UNREALIZED_PLAN_RE = re.compile(
+    r"\b(?:planned\s+to|planning\s+to|thinking\s+(?:of|about)|hoping\s+to|hope\s+to|"
+    r"asked\s+for\s+a\b|compared\s+(?:a\s+few|some|several)\s+options|discussed\s+several|"
+    r"haven['’]t\s+decided|not\s+sure\s+yet|might\s+(?:visit|go|buy|try))\b|"
+    r"计划去|打算去|还没决定|考虑去",
+    re.I,
+)
+_WHERE_Q_RE = re.compile(r"^\s*where\b|在哪里|在哪儿|放哪", re.I)
+_LOCATIVE_CUE_RE = re.compile(
+    r"\b(?:in|into|inside|at|on|onto|under|underneath|behind|beside|near|next\s+to|by|above|below|between|around|over|from|to)\s+(?:the\s+|a\s+|an\s+|my\s+|his\s+|her\s+|their\s+)?[A-Za-z0-9]|"
+    r"在[\u4e00-\u9fa5A-Za-z0-9]|放到|放在|位于",
+    re.I,
+)
+_HOW_LONG_Q_RE = re.compile(r"^\s*how\s+long\b|多久|多长时间", re.I)
+_HOW_MUCH_Q_RE = re.compile(r"^\s*how\s+(?:many|much)\b|多少", re.I)
+_QUANTITY_CUE_RE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|thousand|"
+    r"half|quarter|dozen|couple|few|several|once|twice|none|hour|hours|minute|minutes|day|days|week|weeks|month|months|year|years)\b|"
+    r"[$€£¥%]|[\d一二两三四五六七八九十百千万]+[个次天周月年小时分钟元块]",
+    re.I,
+)
+_DURATION_EVIDENCE_RE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"couple\s+of|few|several|half\s+an?)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b|"
+    r"\b(?:since|from)\s+(?:(?:19|20)\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|"
+    r"[\d一二两三四五六七八九十半]+\s*(?:天|周|个?月|年|小时|分钟)",
+    re.I,
+)
+_EXACT_DATE_Q_RE = re.compile(r"\b(?:on\s+what\s+date|what\s+date|what\s+day\s+did)\b|哪一天|具体哪天|几月几[日号]", re.I)
+_CONCRETE_DATE_RE = re.compile(
+    r"\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?|"
+    r"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|"
+    r"yesterday|today|last\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|"
+    r"\d{1,2}月\d{1,2}[日号]|昨天|今天",
+    re.I,
+)
+_PREF_Q_RE = re.compile(r"\b(?:prefer|favorite|favourite)\b|偏好|最喜欢|喜欢什么", re.I)
+_PREF_EVIDENCE_RE = re.compile(
+    r"\b(?:prefer|prefers|preferred|favorite|favourite|like|likes|liked|love|loves|loved|enjoy|enjoys|enjoyed|"
+    r"chose|choose|chosen|pick|picked|recommend|recommended|go\s+with|fan\s+of|into)\b|喜欢|偏好|最爱|爱吃|爱看",
+    re.I,
+)
+
+
+def _query_entity_phrases(query: str) -> list[set[str]]:
+    """Extract multi-word proper noun phrases from ``query`` (skipping leading question/date words)."""
+    phrases: list[set[str]] = []
+    for m in _ENTITY_PHRASE_RE.finditer(query or ""):
+        words = m.group(1).split()
+        while words and words[0] in _LEADING_Q_CAPS:
+            words.pop(0)
+        words = [w for w in words if w not in _DATE_PROPER_WORDS]
+        if len(words) >= 2:
+            stems = stem_terms(" ".join(words))
+            if len(stems) >= 2:
+                phrases.append(stems)
+    return phrases
+
+
+def _query_possessive_targets(query: str) -> list[frozenset[str]]:
+    """Extract concrete possessed target noun stems (e.g. 'my hamster', 'my uncle's', 'my dad')."""
+    targets: list[frozenset[str]] = []
+    for m in _POSSESSIVE_TARGET_RE.finditer(query or ""):
+        word = m.group(1).casefold()
+        if word in _POSSESSIVE_GENERIC or len(word) < 3:
+            continue
+        st = light_stem(word)
+        if st in _GENERIC_FRAME_STEMS or st in _POSSESSIVE_GENERIC:
+            continue
+        syns = _TARGET_SYNONYMS.get(word) or _TARGET_SYNONYMS.get(st) or frozenset({st})
+        if syns not in targets:
+            targets.append(syns)
+    return targets
+
+
+def _sentence_satisfies_question(query: str, sent: str, *, qplan=None, row: dict | None = None) -> bool:
+    """Verify a candidate sentence actually supplies the asked answer type and avoids distractor traps."""
+    q = (query or "").strip()
+    s = (sent or "").strip()
+    if not s:
+        return False
+
+    # 1. Past-only state ("used to be ...") cannot answer a current-state question unless it also states replacement
+    if _CURRENT_ASK_RE.search(q) and not (qplan and qplan.is_historical):
+        if _PAST_ONLY_STATE_RE.search(s) and not re.search(r"\b(?:replaced|now\s+is|currently|took\s+over|succeeded)\b|改为|换成|现在是|接替", s, re.I):
+            return False
+
+    # 2. Unrealized intention/plan/deliberation cannot answer a completed-action fact question
+    if _UNREALIZED_PLAN_RE.search(s) and not re.search(r"\b(?:plan|planning|thinking|hope|consider|option|discuss)\b|计划|打算|考虑", q, re.I):
+        return False
+
+    # 3. Temporal preposition polarity ("after X" vs "before X")
+    q_after = bool(re.search(r"\bafter\b", q, re.I))
+    q_before = bool(re.search(r"\bbefore\b", q, re.I))
+    if q_after and not q_before and re.search(r"\bbefore\b", s, re.I) and not re.search(r"\bafter\b", s, re.I):
+        return False
+    if q_before and not q_after and re.search(r"\bafter\b", s, re.I) and not re.search(r"\bbefore\b", s, re.I):
+        return False
+
+    # 4. Question-type answer-slot presence checks
+    if _WHERE_Q_RE.search(q) and not _LOCATIVE_CUE_RE.search(s):
+        return False
+    if _HOW_LONG_Q_RE.search(q) and not _DURATION_EVIDENCE_RE.search(s):
+        return False
+    if _HOW_MUCH_Q_RE.search(q) and not _QUANTITY_CUE_RE.search(s):
+        return False
+    if _EXACT_DATE_Q_RE.search(q) and not _CONCRETE_DATE_RE.search(s):
+        return False
+    if _PREF_Q_RE.search(q) and not (_PREF_EVIDENCE_RE.search(s) or (row and row.get("explicit_preference"))):
+        return False
+
+    return True
+
 
 def stem_evidence_matches_query(
     query: str,
@@ -56,7 +258,7 @@ def stem_evidence_matches_query(
     exact_hit: bool = False,
     speaker: str | None = None,
 ) -> tuple[bool, float, int]:
-    """Return ``(matched, overlap_ratio, overlap_count)`` using stem-normalized content terms."""
+    """Return ``(matched, overlap_ratio, overlap_count)`` with entity, possessive & specific-stem grounding."""
     if exact_hit:
         return True, 1.0, 2
     raw_q_stems = stem_terms(query)
@@ -64,23 +266,60 @@ def stem_evidence_matches_query(
         return False, 0.0, 0
     q_stems = expand_category_stems(raw_q_stems)
     e_stems = stem_terms(text)
-    overlap = q_stems & e_stems
+    sp_stems = stem_terms(speaker) if speaker else set()
+    e_with_sp = e_stems | sp_stems
+    overlap = q_stems & e_with_sp
     count = len(overlap)
     ratio = min(1.0, count / len(raw_q_stems))
     if count == 0:
         return False, 0.0, 0
-    sp_stems = stem_terms(speaker) if speaker else set()
+
+    # 1. Multi-word proper entity phrases in the query (e.g. "Birch Light", "Harbor Line") MUST match intact
+    entity_phrases = _query_entity_phrases(query)
+    entity_phrase_stems: set[str] = set()
+    for phrase_stems in entity_phrases:
+        entity_phrase_stems.update(phrase_stems)
+        if not all(_stem_matches_set(ps, e_with_sp) for ps in phrase_stems):
+            return False, 0.0, 0
+
+    # 2. Concrete possessed targets / kinship roles (e.g. "my hamster", "my uncle's", "my dad") MUST match
+    for target_syns in _query_possessive_targets(query):
+        if not any(_stem_matches_set(ts, e_with_sp) for ts in target_syns):
+            return False, 0.0, 0
+
     non_speaker_q = raw_q_stems - sp_stems
     non_speaker_overlap = overlap - sp_stems
     if non_speaker_q and not non_speaker_overlap:
         return False, 0.0, 0
-    if len(non_speaker_q) >= 3 and len(non_speaker_overlap) < 2 and ratio < 0.50:
-        return False, ratio, count
+
+    # 3. Generic framing words or bare entity-name echo alone NEVER justify answering
+    specific_q = non_speaker_q - _GENERIC_FRAME_STEMS
+    topic_q = specific_q - entity_phrase_stems
+    if topic_q:
+        matched_topic = [st for st in topic_q if _stem_matches_set(st, e_stems)]
+        if not matched_topic:
+            return False, 0.0, 0
+        # When the query has 1-2 specific non-entity topic stems (e.g. "vintage films", "hamster", "podcast"),
+        # require all of them to be grounded so near-miss substitutions cannot pass
+        if len(topic_q) <= 2 and len(matched_topic) < len(topic_q):
+            return False, ratio, count
+    elif specific_q:
+        if not any(_stem_matches_set(st, e_stems) for st in specific_q):
+            return False, 0.0, 0
+
+    # Recount morphological stem overlap so "graduate"/"graduated" and "live"/"lives" count properly
+    morph_hits = sum(1 for st in non_speaker_q if _stem_matches_set(st, e_with_sp))
+    morph_ratio = min(1.0, morph_hits / max(1, len(non_speaker_q))) if non_speaker_q else ratio
+    eff_count = max(count, morph_hits)
+    eff_ratio = max(ratio, morph_ratio)
+
+    if len(non_speaker_q) >= 3 and max(len(non_speaker_overlap), morph_hits) < 2 and eff_ratio < 0.50:
+        return False, eff_ratio, eff_count
     if len(raw_q_stems) <= 2:
-        return (count >= 1), ratio, count
+        return (eff_count >= 1), eff_ratio, eff_count
     if len(raw_q_stems) <= 4:
-        return (count >= 2 or (entity_anchor and len(non_speaker_overlap) >= 1) or ratio >= 0.45), ratio, count
-    return (count >= 2 and ratio >= 0.25) or (entity_anchor and len(non_speaker_overlap) >= 2), ratio, count
+        return (eff_count >= 2 or (entity_anchor and max(len(non_speaker_overlap), morph_hits) >= 1) or eff_ratio >= 0.45), eff_ratio, eff_count
+    return (eff_count >= 2 and eff_ratio >= 0.25) or (entity_anchor and max(len(non_speaker_overlap), morph_hits) >= 2), eff_ratio, eff_count
 
 
 def resolve_row_event_ts(row: dict) -> float | None:
@@ -206,7 +445,14 @@ def _answer_temporal_duration(query: str, rows: list[dict], reference_time: floa
         row, hits = _best_row_for_clause(q, rows)
         if row and hits >= 2:
             text = strip_step_tags(row.get("plain") or row.get("text") or "")
-            m_dur = _DURATION_PHRASE.search(text)
+            matched_ok, _, _ = stem_evidence_matches_query(
+                q,
+                text,
+                entity_anchor=bool(row.get("entity_anchor")),
+                exact_hit=bool(row.get("exact_ident_hit")),
+                speaker=row.get("speaker"),
+            )
+            m_dur = _DURATION_PHRASE.search(text) if matched_ok else None
             if m_dur:
                 resp = f"{m_dur.group(1)} — {text[:180]}"
                 return {
@@ -326,6 +572,8 @@ def _extract_focused_claims(query: str, rows: list[dict], *, qplan=None, max_wor
                 s_stems = stem_terms(sent)
                 is_question_sent = sent.rstrip().endswith(("?", "？"))
             # Score sentences strictly by non-speaker content stems so greetings ("Wow, Caroline!") score 0!
+            if not _sentence_satisfies_question(query, effective_sent, qplan=qplan, row=row):
+                continue
             s_hits = len(non_sp_q & s_stems)
             s_ratio = min(1.0, s_hits / max(1, len(q_stems - sp_stems) or len(q_stems)))
             if s_hits == 0 and len(sentences) > 1:
@@ -575,7 +823,54 @@ def unified_answer(engine, query: str, bundle: dict, *, calculator=None) -> dict
                 "partial": False,
             }
 
-    # 4. Stem-aware grounded extractive answering with update dominance & strict abstention
+    # 4. Coordinated multi-facet answering: evaluate each facet independently for partial/refusal accuracy
+    facets = list((bundle.get("parsed_query") or {}).get("facets") or ())
+    if len(facets) >= 2:
+        answered_map: dict[str, list[str]] = {}
+        unanswered_list: list[str] = []
+        facet_claims: list[dict] = []
+        seen_claim_texts: set[str] = set()
+        for facet in facets:
+            f_claims = _extract_focused_claims(facet, rows, qplan=qplan, max_words=32)
+            if f_claims:
+                top_c = f_claims[0]
+                answered_map[facet] = list(top_c["evidence_ids"])
+                norm_c = top_c["text"].casefold().strip()
+                if norm_c not in seen_claim_texts:
+                    seen_claim_texts.add(norm_c)
+                    facet_claims.append(top_c)
+            else:
+                unanswered_list.append(facet)
+        if not answered_map:
+            return {
+                **bundle,
+                "response": refusal,
+                "reasoning": {"evidence_synthesis": "", "anti_intuitive_override": False, "rejected_noise_ids": []},
+                "llm_fallback": False,
+                "claims": [],
+                "abstained": True,
+                "partial": False,
+                "answered_facets": {},
+                "unanswered_facets": unanswered_list,
+            }
+        resp = " ".join(c["text"] for c in facet_claims)
+        is_partial = bool(unanswered_list)
+        if is_partial:
+            miss_prefix = "未找到证据的子问题：" if chinese else "Unanswered: "
+            resp = f"{resp} ({miss_prefix}{'; '.join(unanswered_list)})"
+        return {
+            **bundle,
+            "response": resp,
+            "reasoning": {"evidence_synthesis": resp, "anti_intuitive_override": False, "rejected_noise_ids": []},
+            "llm_fallback": False,
+            "claims": facet_claims,
+            "abstained": False,
+            "partial": is_partial,
+            "answered_facets": answered_map,
+            "unanswered_facets": unanswered_list,
+        }
+
+    # 5. Stem-aware grounded extractive answering with update dominance & strict abstention
     claims = _extract_focused_claims(query, rows, qplan=qplan)
     if not claims:
         return {

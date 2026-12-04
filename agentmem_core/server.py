@@ -2,15 +2,14 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import asynccontextmanager, contextmanager
-from secrets import compare_digest
 from threading import RLock, local
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from agentmem_core.auth import AuthenticationError, TenantAuthorizationError, TenantAuthorizer
 from agentmem_core.chrono import parse_session_clock
 from agentmem_core.engine import CognitiveMemoryEngine
 from agentmem_core.storage.base import RecallFilter
@@ -292,13 +291,22 @@ def _wrap_llm_for_lock(llm, lock: ReleasableRLock):
     return _UnlockingLLM(llm)
 
 
-def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_engine=None, unified_engine=None):
+def create_app(
+    *,
+    db_url=None,
+    api_key=None,
+    tenant_tokens=None,
+    engine=None,
+    vfs_db_url=None,
+    vfs_engine=None,
+    unified_engine=None,
+):
     from agentmem_core.adapters.http import build_unified_router
     from agentmem_core.compat.v1_shim import UnifiedV1Shim, UnifiedVFSShim, attach_v1_deprecation_middleware
     from agentmem_core.core import UnifiedMemoryEngine
     from agentmem_core.env import getenv_compat
 
-    key = getenv_compat("API_KEY") if api_key is None else api_key
+    authorizer = TenantAuthorizer.from_config(api_key=api_key, tenant_tokens=tenant_tokens)
     lock = ReleasableRLock()
 
     def _get_unified(app) -> UnifiedMemoryEngine:
@@ -371,13 +379,46 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             if app.state.vfs is not None and app.state.vfs_owned:
                 app.state.vfs.close()
 
-    def authenticate(authorization: str | None = Header(default=None)):
-        if key and not compare_digest((authorization or "").encode(), f"Bearer {key}".encode()):
-            raise HTTPException(401, "invalid bearer credentials", headers={"WWW-Authenticate": "Bearer"})
+    def authenticate(request: Request, authorization: str | None = Header(default=None)):
+        try:
+            request.state.principal = authorizer.authenticate_header(authorization)
+        except AuthenticationError as exc:
+            raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+
+    def _authorize(
+        request: Request,
+        user_id: str,
+        agent_id: str = "default",
+        *,
+        scope_key=None,
+        scope_chain=None,
+        tool_name: str | None = None,
+        tool_args: dict | None = None,
+    ) -> None:
+        principal = getattr(request.state, "principal", None)
+        if principal is None:
+            raise HTTPException(401, "missing authenticated principal", headers={"WWW-Authenticate": "Bearer"})
+        try:
+            authorizer.authorize(
+                principal,
+                user_id=user_id,
+                agent_id=agent_id,
+                scope_key=scope_key,
+                scope_chain=scope_chain,
+                tool_name=tool_name,
+                tool_args=tool_args,
+            )
+        except TenantAuthorizationError as exc:
+            raise HTTPException(403, str(exc)) from exc
 
     app = FastAPI(title="Agent Memory Engine", lifespan=lifespan, dependencies=[Depends(authenticate)])
     attach_v1_deprecation_middleware(app)
-    app.include_router(build_unified_router(lambda: _get_unified(app), lock))
+    app.include_router(build_unified_router(lambda: _get_unified(app), lock, authorize=_authorize))
+
+    @app.exception_handler(TenantAuthorizationError)
+    async def forbidden_tenant(request, error):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": str(error)}, status_code=403)
 
     @app.exception_handler(ValueError)
     async def bad_input(request, error):
@@ -400,11 +441,12 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     @app.get("/health")
     def health():
         with lock:
-            return app.state.engine.store.health_check()
+            return {**app.state.engine.store.health_check(), "auth_mode": authorizer.auth_mode}
 
     @app.post("/v1/memories/retain", include_in_schema=False)
     @app.post("/v1/retain")
-    def retain(body: Retain):
+    def retain(body: Retain, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         scope = {**body.owner(), "session_id": body.session_id or "default"}
         with lock:
             service = app.state.engine
@@ -450,7 +492,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
 
     @app.post("/v1/memories/recall", include_in_schema=False)
     @app.post("/v1/recall")
-    def recall(body: Recall, response: Response):
+    def recall(body: Recall, response: Response, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         start, end = _timestamp(body.time_start), _timestamp(body.time_end)
         if start is not None and end is not None and start >= end:
             raise ValueError("time_start must precede time_end")
@@ -494,7 +537,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
 
     @app.post("/v1/memories/reflect", include_in_schema=False)
     @app.post("/v1/reflect")
-    def reflect(body: ReasonRequest):
+    def reflect(body: ReasonRequest, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             if app.state.unified is not None:
                 ref_ts = _timestamp(body.reference_time) if body.reference_time is not None else body.timestamp
@@ -509,7 +553,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return app.state.engine.reflect(**body.model_dump())
 
     @app.post("/v1/answer")
-    def answer(body: ReasonRequest):
+    def answer(body: ReasonRequest, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             if app.state.unified is not None:
                 ref_ts = _timestamp(body.reference_time) if body.reference_time is not None else body.timestamp
@@ -524,69 +569,81 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return app.state.engine.answer(**body.model_dump())
 
     @app.post("/v1/consolidate")
-    def consolidate(body: Maintenance):
+    def consolidate(body: Maintenance, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return app.state.engine.maintain(**body.model_dump(exclude={"session_id"}))
 
     @app.post("/v1/turns/buffer")
-    def buffer_turn(body: Buffer):
+    def buffer_turn(body: Buffer, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return {"turn_id": app.state.engine.buffer_turn(
                 **body.model_dump(exclude={"user_id", "agent_id", "session_id"}), **body.session_owner())}
 
     @app.post("/v1/tasks")
-    def start_task(body: TaskStart):
+    def start_task(body: TaskStart, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             task_id = app.state.engine.start_task(body.goal, body.task_id, body.ttl_sec, **body.session_owner())
             return {"task_id": task_id}
 
     @app.post("/v1/tasks/{task_id}/workspace")
-    def task_workspace(task_id: str, body: Owner):
+    def task_workspace(task_id: str, body: Owner, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return app.state.engine.get_task_workspace(task_id, **body.session_owner())
 
     @app.post("/v1/tasks/{task_id}/items")
-    def add_task_item(task_id: str, body: WorkItem):
+    def add_task_item(task_id: str, body: WorkItem, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             item = app.state.engine.record_task_evidence(
                 task_id, body.content, body.item_type, body.source_refs, **body.session_owner())
             return {"item_id": item}
 
     @app.post("/v1/tasks/{task_id}/items/{item_id}/verify")
-    def verify_item(task_id: str, item_id: str, body: Verification):
+    def verify_item(task_id: str, item_id: str, body: Verification, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             app.state.engine.verify_task_item(task_id, item_id, body.status, body.verifier_ref, **body.session_owner())
             return {"verification_status": body.status}
 
     @app.post("/v1/tasks/{task_id}/checkpoint")
-    def checkpoint_task(task_id: str, body: TaskCheckpoint):
+    def checkpoint_task(task_id: str, body: TaskCheckpoint, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return {"checkpoint": app.state.engine.checkpoint_task(task_id, body.state_dict, **body.session_owner())}
 
     @app.post("/v1/tasks/{task_id}/resume")
-    def resume_task(task_id: str, body: Owner):
+    def resume_task(task_id: str, body: Owner, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return {"checkpoint": app.state.engine.resume_task(task_id, **body.session_owner())}
 
     @app.post("/v1/tasks/{task_id}/commit")
-    def commit_task(task_id: str, body: Owner):
+    def commit_task(task_id: str, body: Owner, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return {"promoted": app.state.engine.commit_task(task_id, **body.session_owner())}
 
     @app.post("/v1/memories/drilldown", include_in_schema=False)
     @app.post("/v1/drilldown")
-    def drilldown(body: Drilldown):
+    def drilldown(body: Drilldown, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return app.state.engine.store.fetch_raw_window(body.turn_ids, body.window, **body.owner(), session_id=body.session_id)
 
     @app.get("/v1/memories/history/{target:path}", include_in_schema=False)
     @app.get("/v1/history/{target:path}")
-    def history(target, user_id: str = "default", agent_id: str = "default", session_id: str | None = None):
+    def history(target, request: Request, user_id: str = "default", agent_id: str = "default", session_id: str | None = None):
+        _authorize(request, user_id, agent_id)
         with lock:
             return app.state.engine.store.memory_history(target, scope=(user_id, agent_id, session_id))
 
     @app.delete("/v1/memories/{id}")
-    def forget(id, hard: bool = False, user_id: str = "default", agent_id: str = "default", session_id: str | None = None):
+    def forget(id, request: Request, hard: bool = False, user_id: str = "default", agent_id: str = "default", session_id: str | None = None):
+        _authorize(request, user_id, agent_id)
         with lock:
             service = app.state.engine
             if session_id is not None and service.store.get_line(id, scope=(user_id, agent_id, session_id)) is None:
@@ -603,7 +660,15 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return app.state.engine.as_tools()
 
     @app.post("/v1/tools/dispatch")
-    def dispatch(body: Dispatch):
+    def dispatch(body: Dispatch, request: Request):
+        parsed_args = body.arguments if isinstance(body.arguments, dict) else None
+        if parsed_args is None and isinstance(body.arguments, str):
+            try:
+                decoded = json.loads(body.arguments)
+                parsed_args = decoded if isinstance(decoded, dict) else None
+            except Exception:
+                parsed_args = None
+        _authorize(request, body.user_id, body.agent_id, tool_name=body.name, tool_args=parsed_args)
         with lock:
             if body.name == "memory_search":
                 shim = _get_v1_shim(app)
@@ -629,10 +694,12 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
     def vfs_health():
         with lock:
             vfs = _get_vfs(app)
-            return vfs.health_check() if hasattr(vfs, "health_check") else vfs.store.health_check()
+            info = vfs.health_check() if hasattr(vfs, "health_check") else vfs.store.health_check()
+            return {**info, "auth_mode": authorizer.auth_mode}
 
     @app.post("/v2/vfs/transcripts")
-    def vfs_append_transcript(body: VFSTranscript):
+    def vfs_append_transcript(body: VFSTranscript, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             rec = _get_vfs(app).append_transcript(
                 body.text, role=body.role, timestamp=body.timestamp, speaker=body.speaker,
@@ -643,17 +710,20 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return {"transcript_id": rec.transcript_id, "session_id": rec.session_id, "timestamp": rec.timestamp}
 
     @app.post("/v2/vfs/write")
-    def vfs_write(body: VFSWrite):
+    def vfs_write(body: VFSWrite, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return _get_vfs(app).write(**body.model_dump(exclude={"user_id", "agent_id", "session_id"}), **body.owner())
 
     @app.post("/v2/vfs/write-rule")
-    def vfs_write_rule(body: VFSWriteRule):
+    def vfs_write_rule(body: VFSWriteRule, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return _get_vfs(app).write_rule(**body.model_dump(exclude={"user_id", "agent_id", "session_id"}), **body.owner())
 
     @app.post("/v2/vfs/read-note")
-    def vfs_read_note(body: VFSPath):
+    def vfs_read_note(body: VFSPath, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             node = _get_vfs(app).read_note(body.path, **body.owner())
             if node is None:
@@ -661,7 +731,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return node
 
     @app.post("/v2/vfs/tree")
-    def vfs_tree(body: VFSPath):
+    def vfs_tree(body: VFSPath, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             vfs = _get_vfs(app)
             if hasattr(vfs, "store"):
@@ -671,7 +742,8 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return {"path": body.path, "outline": outline}
 
     @app.post("/v2/vfs/search")
-    def vfs_search(body: VFSSearch):
+    def vfs_search(body: VFSSearch, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             tags = tuple(body.salience_tags) if body.salience_tags else None
             return _get_vfs(app).search(
@@ -680,17 +752,20 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             )
 
     @app.post("/v2/vfs/context")
-    def vfs_context(body: VFSContext):
+    def vfs_context(body: VFSContext, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return _get_vfs(app).build_context(**body.model_dump(exclude={"user_id", "agent_id", "session_id"}), **body.owner())
 
     @app.post("/v2/vfs/compact")
-    def vfs_compact(body: VFSCompact):
+    def vfs_compact(body: VFSCompact, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             return _get_vfs(app).compact_directory(body.dir_path, **body.owner())
 
     @app.post("/v2/vfs/rollback")
-    def vfs_rollback(body: VFSRollback):
+    def vfs_rollback(body: VFSRollback, request: Request):
+        _authorize(request, body.user_id, body.agent_id)
         with lock:
             vfs = _get_vfs(app)
             if not hasattr(vfs, "store"):
@@ -708,7 +783,15 @@ def create_app(*, db_url=None, api_key=None, engine=None, vfs_db_url=None, vfs_e
             return vfs.as_tools() if hasattr(vfs, "store") else _get_unified(app).as_tools().openai_definitions()
 
     @app.post("/v2/vfs/tools/dispatch")
-    def vfs_tools_dispatch(body: Dispatch):
+    def vfs_tools_dispatch(body: Dispatch, request: Request):
+        parsed_args = body.arguments if isinstance(body.arguments, dict) else None
+        if parsed_args is None and isinstance(body.arguments, str):
+            try:
+                decoded = json.loads(body.arguments)
+                parsed_args = decoded if isinstance(decoded, dict) else None
+            except Exception:
+                parsed_args = None
+        _authorize(request, body.user_id, body.agent_id, tool_name=body.name, tool_args=parsed_args)
         with lock:
             vfs = _get_vfs(app)
             if hasattr(vfs, "store"):

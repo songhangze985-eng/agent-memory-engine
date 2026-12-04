@@ -24,7 +24,7 @@ _HISTORICAL_BEFORE_CUE = re.compile(
     r"之前|原本|以前|原先|最初|修改前|刚开始",
     re.I,
 )
-_AS_OF_CUE = re.compile(r"\b(?:as\s+of|by\s+the\s+end\s+of|back\s+in|at\s+the\s+time\s+of)\b|截至", re.I)
+_AS_OF_CUE = re.compile(r"\b(?:as\s+of|by\s+the\s+end\s+of|back\s+in|at\s+the\s+time\s+of)\b|截至|当时|那时(?:候)?", re.I)
 _CHANGE_DIR_CUE = re.compile(r"\b(?:increase\s+or\s+decrease|increased\s+or\s+decreased|more\s+or\s+less|higher\s+or\s+lower|go\s+up\s+or\s+down)\b|增加还是减少|涨了还是跌了", re.I)
 _AGGREGATE_CUE = re.compile(
     r"\b(?:how many|how much|total|all|both|every|list|count|number of|altogether|combined|compared to|average)\b|"
@@ -198,18 +198,21 @@ def build_query_plan(
     elif _DATE_ASK_CUE.search(query or ""):
         temporal_order = "date"
 
-    # Compute explicit time window from chrono spans or temporal intent
-    win_start = temporal.start_ts
-    win_end = temporal.end_ts
-    if windows and win_start is None and win_end is None:
+    # Prefer precise chrono calendar spans (day/week/month) over coarse year-only temporal intent
+    win_start: float | None = None
+    win_end: float | None = None
+    if windows:
         starts = [w.start for w in windows if w.start is not None]
         ends = [w.end for w in windows if w.end is not None]
         if starts:
             win_start = min(starts)
         if ends:
             win_end = max(ends)
+    if win_start is None and win_end is None:
+        win_start = temporal.start_ts
+        win_end = temporal.end_ts
 
-    # Explicit past as_of point ("as of March 2024", "back in 2022")
+    # Explicit past as_of point ("as of March 2024", "截至2026年2月1日", "2026年4月1日当时")
     explicit_as_of: float | None = None
     if _AS_OF_CUE.search(query or "") and win_end is not None and win_end < effective_time:
         explicit_as_of = win_end

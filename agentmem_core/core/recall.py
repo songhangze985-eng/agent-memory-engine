@@ -11,8 +11,8 @@ from agentmem_core.core.episodes import EpisodeLog
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.graph_enum import coverage_first_session_pack, enumerate_entity_graph_candidates
 from agentmem_core.core.plan import QueryPlan, RecallConfig, build_query_plan, plan_with_llm_if_needed
-from agentmem_core.core.scopes import ScopeChain, apply_scope_precedence
-from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence
+from agentmem_core.core.scopes import ScopeChain, apply_scope_precedence, normalize_scope_key
+from agentmem_core.core.supersede import SlotSupersedeTracker, resolve_relative_occurrence, resolve_relative_occurrence_span
 from agentmem_core.core.text import stem_terms
 from agentmem_core.extract import is_greeting
 from agentmem_core.identifiers import compares_versions
@@ -45,17 +45,36 @@ def _is_pinned(fact: dict) -> bool:
     )
 
 
-def _fact_effective_ts(fact: dict) -> float:
-    occ = fact.get("occurrence_start")
-    if occ is not None:
-        return float(occ)
+def _fact_effective_span(fact: dict) -> tuple[float, float]:
+    occ_start = fact.get("occurrence_start")
+    occ_end = fact.get("occurrence_end")
+    if occ_start is not None:
+        s = float(occ_start)
+        e = float(occ_end) if occ_end is not None else s
+        return (s, max(s, e))
     mention = fact.get("mention_time")
-    rel = resolve_relative_occurrence(fact.get("plain") or fact.get("text") or "", mention)
-    if rel is not None:
-        return float(rel)
+    rel_span = resolve_relative_occurrence_span(fact.get("plain") or fact.get("text") or "", mention)
+    if rel_span is not None and rel_span.start is not None:
+        s = float(rel_span.start)
+        e = float(rel_span.end) if rel_span.end is not None else s
+        return (s, max(s, e))
     if mention is not None:
-        return float(mention)
-    return float(fact.get("event_time_start") or fact.get("ingest_time") or 0.0)
+        m = float(mention)
+        return (m, m)
+    fallback = float(fact.get("event_time_start") or fact.get("ingest_time") or 0.0)
+    return (fallback, fallback)
+
+
+def _fact_effective_ts(fact: dict) -> float:
+    return _fact_effective_span(fact)[0]
+
+
+def _fact_validity_start(fact: dict) -> float:
+    if fact.get("valid_from") is not None:
+        return float(fact["valid_from"])
+    if fact.get("occurrence_start") is not None:
+        return float(fact["occurrence_start"])
+    return _fact_mention_ts(fact)
 
 
 def _fact_mention_ts(fact: dict) -> float:
@@ -142,6 +161,8 @@ def _resolve_cross_session_updates(ranked: list[dict], query: str, qplan: QueryP
                 continue
             if fj["session_id"] == fi["session_id"]:
                 continue
+            if normalize_scope_key(fj.get("scope_key")) != normalize_scope_key(fi.get("scope_key")):
+                continue
             snip_j, stems_j, nums_j = focused[j]
             if len(q_content & stems_j) < 2:
                 continue
@@ -215,7 +236,13 @@ def _make_raw_turn_candidate(
     mention_ts = float(hit["mention_time"]) if hit.get("mention_time") is not None else event_ts
     role = str(hit.get("role") or "user")
     speaker = hit.get("speaker") or role
-    occ = float(hit["occurrence_start"]) if hit.get("occurrence_start") is not None else resolve_relative_occurrence(raw_text, mention_ts)
+    rel_span = resolve_relative_occurrence_span(raw_text, mention_ts) if hit.get("occurrence_start") is None else None
+    occ = float(hit["occurrence_start"]) if hit.get("occurrence_start") is not None else (
+        float(rel_span.start) if (rel_span is not None and rel_span.start is not None) else None
+    )
+    occ_end = float(hit["occurrence_end"]) if hit.get("occurrence_end") is not None else (
+        float(rel_span.end) if (rel_span is not None and rel_span.end is not None) else occ
+    )
     epistemic = "experience" if role in {"assistant", "tool"} else "world"
     pref_raw = hit.get("preference_json")
     pref_obj = None
@@ -263,7 +290,7 @@ def _make_raw_turn_candidate(
         "ingest_time": ingest_ts,
         "mention_time": mention_ts,
         "occurrence_start": occ,
-        "occurrence_end": occ,
+        "occurrence_end": occ_end,
         "confidence": 1.0,
         "revision": 0,
         "source_turn_ids": [tid],
@@ -1046,22 +1073,22 @@ def unified_recall(
                 else:
                     ranked = _fit_context(ranked, max(effective_top_k, 50), token_budget)
 
-    # 3. M2 Query-Time `explicit_as_of` Filter (point-in-time historical view)
+    # 3. M2 Query-Time `explicit_as_of` Filter (point-in-time historical view, backfill-safe)
     if qplan.explicit_as_of is not None:
         cutoff = float(qplan.explicit_as_of)
         ranked = [
             f for f in ranked
-            if _fact_mention_ts(f) <= cutoff and (f.get("valid_until") is None or float(f["valid_until"]) > cutoff)
+            if _fact_validity_start(f) <= cutoff and (f.get("valid_until") is None or float(f["valid_until"]) > cutoff)
         ]
 
-    # 4. M2 Query-Time Time-Window Constraint Boost
+    # 4. M2 Query-Time Time-Window Constraint Boost (true closed calendar-interval overlap)
     win_start, win_end = qplan.time_window
     if (win_start is not None or win_end is not None) and not qplan.identifiers and not qplan.versions and len(ranked) > 1:
         def _in_window(fact: dict) -> bool:
-            ts = _fact_effective_ts(fact)
-            if win_start is not None and ts < win_start - 86400.0:
+            f_start, f_end = _fact_effective_span(fact)
+            if win_start is not None and f_end < win_start:
                 return False
-            if win_end is not None and ts > win_end + 86400.0:
+            if win_end is not None and f_start > win_end:
                 return False
             return True
 
