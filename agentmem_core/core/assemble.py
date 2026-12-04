@@ -12,7 +12,7 @@ from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.profiles import MemoryProfile, load_profile
 from agentmem_core.core.scopes import ScopeChain
 from agentmem_core.core.supersede import SlotSupersedeTracker
-from agentmem_core.textutil import estimate_tokens, strip_step_tags
+from agentmem_core.textutil import resolve_token_counter, strip_step_tags, trim_to_token_budget
 from agentmem_core.views.profile import ProfileView
 from agentmem_core.views.vfs import VFSView
 
@@ -72,11 +72,32 @@ def unified_assemble(
     profile: str | Path | MemoryProfile = "conversational",
     workspace=None,
     recent=(),
+    token_counter=None,
 ) -> dict:
-    """Unify reconstructive coverage-first assembly and progressive disclosure with zero profile branches."""
+    """Unify reconstructive coverage-first assembly and progressive disclosure with strict hard token caps."""
     spec = load_profile(profile)
     eff_disclosure = disclosure or spec.disclosure
     exclude_stale = spec.stale_policy == "exclude"
+    budget = max(0, int(token_budget))
+    count_tokens, tokenizer_name = resolve_token_counter(token_counter)
+
+    def _combined_tokens(pfx: str, dyn: str) -> int:
+        if pfx and dyn:
+            return count_tokens(f"{pfx}\n\n{dyn}")
+        return count_tokens(pfx or dyn)
+
+    def _hard_fit_dynamic(pfx: str, dyn: str) -> tuple[str, bool]:
+        if not dyn:
+            return "", False
+        if _combined_tokens(pfx, dyn) <= budget:
+            return dyn, False
+        avail = max(0, budget - count_tokens(pfx))
+        trimmed = trim_to_token_budget(dyn, avail, count_tokens)
+        # Account for separator tokens ("\n\n") between prefix and dynamic if combined still exceeds budget
+        while trimmed and _combined_tokens(pfx, trimmed) > budget:
+            avail = max(0, avail - max(1, _combined_tokens(pfx, trimmed) - budget))
+            trimmed = trim_to_token_budget(trimmed, avail, count_tokens)
+        return trimmed, True
 
     prefix = profile_view.render_system_prefix(
         user_id=user_id,
@@ -86,10 +107,12 @@ def unified_assemble(
         scope_chain=scope_chain,
         exclude_stale=exclude_stale,
     )
-    prefix_tokens = estimate_tokens(prefix)
-    if prefix_tokens > token_budget:
+    prefix_tokens = count_tokens(prefix)
+    was_truncated = False
+    if prefix_tokens > budget:
         prefix = ""
         prefix_tokens = 0
+        was_truncated = True
 
     filtered_ranked, excluded_stale_ids = _apply_stale_policy(
         list(recall_result.get("ranked") or ()),
@@ -101,14 +124,14 @@ def unified_assemble(
         "excluded_stale_ids": excluded_stale_ids,
     }
 
-    # Progressive disclosure mode: emit <=50-char index_summary list + optional outline
+    # Progressive disclosure mode: emit <=50-char index_summary list + optional outline under hard budget
     if eff_disclosure == "progressive":
-        remaining = token_budget - prefix_tokens
-        sections: list[str] = []
+        remaining = max(0, budget - prefix_tokens)
+        outline_block = ""
         items: list[dict] = []
         used = 0
 
-        if spec.include_directory_outline:
+        if spec.include_directory_outline and remaining > 0:
             outline = vfs_view.tree_outline(
                 "/",
                 user_id=user_id,
@@ -116,40 +139,64 @@ def unified_assemble(
                 scope_chain=scope_chain,
                 include_stale=not exclude_stale,
             )
-            outline_block = f"## Directory Outline (ls -R)\n{outline}"
-            cost = estimate_tokens(outline_block) + 2
+            cand_outline = f"## Directory Outline (ls -R)\n{outline}"
+            cost = count_tokens(cand_outline) + 2
             if cost <= remaining:
-                sections.append(outline_block)
+                outline_block = cand_outline
                 used += cost
 
-        summary_lines = ["## Relevant Memories (Progressive Disclosure — call read_note(path) for full detail)"]
-        for fact in filtered_ranked:
-            vpath = fact.get("vfs_path") or f"fact:{fact['id']}"
-            summary = fact.get("index_summary") or fact.get("plain", "")[:50]
-            kind = fact.get("kind", "world")
-            vstat = fact.get("verification_status", "verified")
-            skey = fact.get("scope_key")
-            scope_tag = f"|{skey}" if skey else ""
-            stale_tag = "|STALE" if fact.get("staleness_status") == "stale" else ""
-            line = f"- [{vpath}] ({kind}|{vstat}{scope_tag}{stale_tag}) {summary}"
-            cost = estimate_tokens(line) + 1
-            if used + cost > remaining:
-                break
-            summary_lines.append(line)
-            used += cost
-            items.append({**fact, "kind": "fact", "text": summary, "evidence_id": f"fact:{fact['id']}"})
-        if len(summary_lines) > 1:
-            sections.append("\n".join(summary_lines))
+        summary_header = "## Relevant Memories (Progressive Disclosure — call read_note(path) for full detail)"
+        header_cost = count_tokens(summary_header) + 1
+        summary_entries: list[tuple[str, dict]] = []
+        if remaining > used + header_cost:
+            used += header_cost
+            for fact in filtered_ranked:
+                vpath = fact.get("vfs_path") or f"fact:{fact['id']}"
+                summary = fact.get("index_summary") or fact.get("plain", "")[:50]
+                kind = fact.get("kind", "world")
+                vstat = fact.get("verification_status", "verified")
+                skey = fact.get("scope_key")
+                scope_tag = f"|{skey}" if skey else ""
+                stale_tag = "|STALE" if fact.get("staleness_status") == "stale" else ""
+                line = f"- [{vpath}] ({kind}|{vstat}{scope_tag}{stale_tag}) {summary}"
+                cost = count_tokens(line) + 1
+                if used + cost > remaining:
+                    was_truncated = True
+                    break
+                used += cost
+                item = {**fact, "kind": "fact", "text": summary, "evidence_id": f"fact:{fact['id']}"}
+                summary_entries.append((line, item))
 
-        dynamic = "\n\n".join(sections)
-        dyn_tokens = estimate_tokens(dynamic)
+        def _render_prog(ob: str, entries: list[tuple[str, dict]]) -> str:
+            parts: list[str] = []
+            if ob:
+                parts.append(ob)
+            if entries:
+                parts.append("\n".join([summary_header, *(ln for ln, _ in entries)]))
+            return "\n\n".join(parts)
+
+        dynamic = _render_prog(outline_block, summary_entries)
+        while summary_entries and _combined_tokens(prefix, dynamic) > budget:
+            summary_entries.pop()
+            was_truncated = True
+            dynamic = _render_prog(outline_block, summary_entries)
+        if outline_block and _combined_tokens(prefix, dynamic) > budget:
+            outline_block = ""
+            was_truncated = True
+            dynamic = _render_prog(outline_block, summary_entries)
+        dynamic, trimmed_dyn = _hard_fit_dynamic(prefix, dynamic)
+        was_truncated = was_truncated or trimmed_dyn
+
+        items = [it for _, it in summary_entries]
+        dyn_tokens = count_tokens(dynamic)
+        final_total = _combined_tokens(prefix, dynamic)
         evidence_map = {item["evidence_id"]: item for item in items}
         return {
             **effective_recall,
             "system_prefix": prefix,
             "prefix_version": sha256(prefix.encode("utf-8")).hexdigest()[:12],
             "dynamic_memory": dynamic,
-            "empty_recall": not items and not spec.include_directory_outline,
+            "empty_recall": not items and not bool(outline_block),
             "disclosure": "progressive",
             "profile": spec.name,
             "scope_chain": scope_chain.as_list() if scope_chain else None,
@@ -159,11 +206,15 @@ def unified_assemble(
             "token_breakdown": {
                 "system_prefix": prefix_tokens,
                 "dynamic_memory": dyn_tokens,
-                "total": prefix_tokens + dyn_tokens,
+                "total": final_total,
                 "prefix_tokens": prefix_tokens,
                 "facts_tokens": dyn_tokens,
                 "drilldown_tokens": 0,
-                "total_injected_tokens": prefix_tokens + dyn_tokens,
+                "total_injected_tokens": final_total,
+                "budget": budget,
+                "budget_enforced": True,
+                "tokenizer": tokenizer_name,
+                "truncated": was_truncated,
             },
             "task_id": None,
             "task_status": workspace["status"] if workspace else None,
@@ -171,10 +222,11 @@ def unified_assemble(
             "lexical_facet_coverage": {"facets": [], "covered": 0, "total": 0},
         }
 
-    # Full mode: coverage-first reconstructive assembly + optional outline + L0 fallback turns
+    # Full mode: coverage-first reconstructive assembly + optional outline + L0 fallback turns (strict hard budget)
+    remaining_for_dynamic = max(0, budget - prefix_tokens)
     outline_header = ""
     outline_header_tokens = 0
-    if spec.include_directory_outline:
+    if spec.include_directory_outline and remaining_for_dynamic > 0:
         outline = vfs_view.tree_outline(
             "/",
             user_id=user_id,
@@ -184,31 +236,57 @@ def unified_assemble(
         )
         if outline and "(empty)" not in outline:
             candidate_hdr = f"## Directory Outline (ls -R)\n{outline}"
-            cost = estimate_tokens(candidate_hdr) + 2
-            if cost <= max(128, (token_budget - prefix_tokens) // 4):
+            cost = count_tokens(candidate_hdr) + 2
+            # Strictly bounded by remaining budget (never exceeds remaining_for_dynamic)
+            outline_cap = min(remaining_for_dynamic, max(0, remaining_for_dynamic // 4))
+            if cost <= outline_cap:
                 outline_header = candidate_hdr
                 outline_header_tokens = cost
 
-    bundle = assemble_context(
-        store,
-        effective_recall,
-        prefix=prefix,
-        token_budget=max(64, token_budget - outline_header_tokens),
-        drilldown_top_n=drilldown_top_n,
-        drilldown_window=drilldown_window,
-        query=query,
-        workspace=workspace,
-        recent=recent,
-    )
+    inner_budget = max(0, budget - outline_header_tokens)
+    if inner_budget <= prefix_tokens:
+        bundle = {
+            "system_prefix": prefix,
+            "prefix_version": sha256(prefix.encode("utf-8")).hexdigest()[:12],
+            "dynamic_memory": "",
+            "empty_recall": True,
+            "items": [],
+            "evidence_map": {},
+            "evidence_turn_ids": [],
+            "token_breakdown": {
+                "system_prefix": prefix_tokens,
+                "dynamic_memory": 0,
+                "total": prefix_tokens,
+                "prefix_tokens": prefix_tokens,
+                "facts_tokens": 0,
+                "drilldown_tokens": 0,
+                "total_injected_tokens": prefix_tokens,
+            },
+            "gate_stats": effective_recall.get("gate_stats") or {},
+            "lexical_facet_coverage": {"facets": [], "covered": 0, "total": 0},
+        }
+    else:
+        bundle = assemble_context(
+            store,
+            effective_recall,
+            prefix=prefix,
+            token_budget=inner_budget,
+            drilldown_top_n=drilldown_top_n,
+            drilldown_window=drilldown_window,
+            query=query,
+            workspace=workspace,
+            recent=recent,
+        )
 
     items = list(bundle["items"])
     evidence_map = dict(bundle["evidence_map"])
     evidence_turn_ids = list(bundle["evidence_turn_ids"])
     dynamic = bundle["dynamic_memory"]
-    total_tokens = int(bundle["token_breakdown"]["total"])
+    total_tokens = prefix_tokens + count_tokens(dynamic)
 
     fallback_turns = list(effective_recall.get("episode_fallback_turns") or ())
-    extra_snippets: list[str] = []
+    # Track (snippet, evidence_id, turn_id_or_None) so unified final trim stays consistent with items & evidence_map
+    extra_entries: list[tuple[str, str, int | None]] = []
     seen_turns = set(evidence_turn_ids)
     seen_fact_ids = {item["id"] for item in items if item.get("kind") in {"fact", "observation"} and item.get("id")}
     for item in items:
@@ -226,10 +304,9 @@ def unified_assemble(
                 d_str = date_iso(member.get("event_ts") or member.get("event_time_start")) or ""
                 tag = "[历史版本" + (f" {d_str}" if d_str else "") + "]"
                 snippet = f"{tag} {strip_step_tags(member['plain']).strip()}"
-                cost = estimate_tokens(snippet) + 1
-                if total_tokens + outline_header_tokens + cost > token_budget:
+                cost = count_tokens(snippet) + 1
+                if total_tokens + outline_header_tokens + cost > budget:
                     continue
-                extra_snippets.append(snippet)
                 seen_fact_ids.add(fid)
                 ev_id = f"fact:{fid}"
                 hist_item = {
@@ -243,6 +320,7 @@ def unified_assemble(
                     "evidence_id": ev_id,
                     "historical_slot": skey,
                 }
+                extra_entries.append((snippet, ev_id, None))
                 items.append(hist_item)
                 evidence_map[ev_id] = hist_item
                 total_tokens += cost
@@ -251,14 +329,14 @@ def unified_assemble(
         if tid in seen_turns:
             continue
         snippet = f"[L0 Turn {tid}] {ep['text']}"
-        cost = estimate_tokens(snippet) + 1
-        if total_tokens + outline_header_tokens + cost > token_budget:
+        cost = count_tokens(snippet) + 1
+        if total_tokens + outline_header_tokens + cost > budget:
             continue
-        extra_snippets.append(snippet)
         seen_turns.add(tid)
         evidence_turn_ids.append(tid)
         ev_id = f"turn:{tid}"
         ep_item = {**ep, "evidence_id": ev_id}
+        extra_entries.append((snippet, ev_id, tid))
         items.append(ep_item)
         evidence_map[ev_id] = ep_item
         total_tokens += cost
@@ -268,7 +346,7 @@ def unified_assemble(
         hasattr(store, "get_turn_window")
         and items
         and (qplan is None or (not qplan.identifiers and not qplan.versions))
-        and total_tokens + outline_header_tokens + 48 < token_budget
+        and total_tokens + outline_header_tokens + 48 < budget
     ):
         complex_need = bool(
             qplan is not None
@@ -302,10 +380,9 @@ def unified_assemble(
                     continue
                 sp = nb.get("speaker") or nb.get("role") or "user"
                 snippet = f"[Context Neighbor Turn {ntid} ({sp})] {ntext}"
-                cost = estimate_tokens(snippet) + 1
-                if total_tokens + outline_header_tokens + cost > token_budget:
+                cost = count_tokens(snippet) + 1
+                if total_tokens + outline_header_tokens + cost > budget:
                     continue
-                extra_snippets.append(snippet)
                 seen_turns.add(ntid)
                 evidence_turn_ids.append(ntid)
                 ev_id = f"turn:{ntid}"
@@ -324,6 +401,7 @@ def unified_assemble(
                     "evidence_id": ev_id,
                     "neighbor_context": True,
                 }
+                extra_entries.append((snippet, ev_id, ntid))
                 items.append(nb_item)
                 evidence_map[ev_id] = nb_item
                 total_tokens += cost
@@ -331,18 +409,54 @@ def unified_assemble(
                 if nb_added >= 4:
                     break
 
-    parts = [p for p in (outline_header, dynamic, "\n".join(extra_snippets)) if p]
-    final_dynamic = "\n\n".join(parts)
-    final_total = prefix_tokens + estimate_tokens(final_dynamic)
+    # Unified final hard budget enforcement under the target tokenizer (drop trailing extras -> outline -> trim dynamic)
+    def _compose_full(hdr: str, base_dyn: str, extras: list[tuple[str, str, int | None]]) -> str:
+        ext_txt = "\n".join(s for s, _, _ in extras)
+        return "\n\n".join(p for p in (hdr, base_dyn, ext_txt) if p)
+
+    final_dynamic = _compose_full(outline_header, dynamic, extra_entries)
+    while extra_entries and _combined_tokens(prefix, final_dynamic) > budget:
+        _, dropped_ev, dropped_tid = extra_entries.pop()
+        evidence_map.pop(dropped_ev, None)
+        items = [it for it in items if it.get("evidence_id") != dropped_ev]
+        if dropped_tid is not None and dropped_tid in evidence_turn_ids:
+            evidence_turn_ids.remove(dropped_tid)
+        was_truncated = True
+        final_dynamic = _compose_full(outline_header, dynamic, extra_entries)
+
+    if outline_header and _combined_tokens(prefix, final_dynamic) > budget:
+        outline_header = ""
+        was_truncated = True
+        final_dynamic = _compose_full(outline_header, dynamic, extra_entries)
+
+    final_dynamic, trimmed_dyn = _hard_fit_dynamic(prefix, final_dynamic)
+    was_truncated = was_truncated or trimmed_dyn
+    if not final_dynamic and not items:
+        evidence_map = {}
+        evidence_turn_ids = []
+    elif not final_dynamic and budget == 0:
+        items = []
+        evidence_map = {}
+        evidence_turn_ids = []
+
+    dyn_tokens = count_tokens(final_dynamic)
+    final_total = _combined_tokens(prefix, final_dynamic)
     breakdown = {
         **bundle["token_breakdown"],
-        "dynamic_memory": estimate_tokens(final_dynamic),
+        "system_prefix": prefix_tokens,
+        "prefix_tokens": prefix_tokens,
+        "dynamic_memory": dyn_tokens,
         "total": final_total,
         "total_injected_tokens": final_total,
+        "budget": budget,
+        "budget_enforced": True,
+        "tokenizer": tokenizer_name,
+        "truncated": was_truncated,
     }
     return {
         **effective_recall,
         **bundle,
+        "system_prefix": prefix,
         "dynamic_memory": final_dynamic,
         "empty_recall": not items,
         "disclosure": "full",
