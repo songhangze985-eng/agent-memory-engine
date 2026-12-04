@@ -17,6 +17,27 @@ from agentmem_core.vfs.transcripts import LocalChunkTranscriptStore, TranscriptS
 _GENERIC_SPEAKERS = frozenset({"user", "assistant", "system", "agent", "tool", ""})
 
 
+def build_turn_index_with_span(
+    text: str,
+    *,
+    speaker: str | None = None,
+    mention_time: float | None = None,
+) -> tuple[str, float | None, float | None]:
+    """Build deterministic Raw-First index text plus closed UTC occurrence interval ``(start, end)``.
+
+    Never mutates the stored verbatim ``raw_turns.text``.
+    """
+    clean = strip_step_tags(text or "").strip()
+    if not clean:
+        return "", None, None
+    sp = speaker.strip() if (speaker and speaker.strip().casefold() not in _GENERIC_SPEAKERS) else None
+    spans = resolve_temporal_spans(clean, mention_time) if mention_time is not None else ()
+    primary = occurrence(clean, spans) if spans else None
+    occ_start = float(primary.start) if (primary and primary.start is not None) else None
+    occ_end = float(primary.end) if (primary and primary.end is not None) else occ_start
+    return index_text(clean, sp, spans), occ_start, occ_end
+
+
 def build_turn_index_text(
     text: str,
     *,
@@ -27,14 +48,8 @@ def build_turn_index_text(
 
     Never mutates the stored verbatim ``raw_turns.text``.
     """
-    clean = strip_step_tags(text or "").strip()
-    if not clean:
-        return "", None
-    sp = speaker.strip() if (speaker and speaker.strip().casefold() not in _GENERIC_SPEAKERS) else None
-    spans = resolve_temporal_spans(clean, mention_time) if mention_time is not None else ()
-    primary = occurrence(clean, spans) if spans else None
-    occ_ts = float(primary.start) if (primary and primary.start is not None) else None
-    return index_text(clean, sp, spans), occ_ts
+    idx, occ_start, _ = build_turn_index_with_span(text, speaker=speaker, mention_time=mention_time)
+    return idx, occ_start
 
 
 def default_episode_dir(db_url: str | Path | None) -> tuple[Path, tempfile.TemporaryDirectory | None]:

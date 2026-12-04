@@ -6,10 +6,15 @@ import re
 import time
 
 from agentmem_core.chrono import parse_session_clock
-from agentmem_core.core.episodes import EpisodeLog, build_turn_index_text
+from agentmem_core.core.episodes import EpisodeLog, build_turn_index_with_span
 from agentmem_core.core.facts import UnifiedFactLedger
 from agentmem_core.core.scopes import normalize_override_key, normalize_scope_key
-from agentmem_core.core.supersede import SlotSupersedeTracker, extract_state_slot, resolve_relative_occurrence
+from agentmem_core.core.supersede import (
+    SlotSupersedeTracker,
+    extract_state_slot,
+    reconcile_slot_chain,
+    resolve_relative_occurrence_span,
+)
 from agentmem_core.redact import redact_secrets as _redact_secrets
 from agentmem_core.foresight import interval
 from agentmem_core.identifiers import extract_identifiers
@@ -185,9 +190,14 @@ def ingest_conversational_turn(
             }
 
     # 3. Deterministic Raw-First indexing metadata (pure regex/stemmer, 0 LLM, verbatim text preserved!)
-    indexed_text, occ_ts = build_turn_index_text(raw_text, speaker=eff_speaker, mention_time=eff_mention)
-    if occ_ts is None and clean:
-        occ_ts = resolve_relative_occurrence(clean, eff_mention)
+    indexed_text, occ_ts, occ_end_ts = build_turn_index_with_span(raw_text, speaker=eff_speaker, mention_time=eff_mention)
+    rel_span = resolve_relative_occurrence_span(clean, eff_mention) if clean else None
+    if rel_span is not None and rel_span.start is not None:
+        # Prefer explicit relative anchor (e.g. "today" / "last week" / "上个月") with exact calendar bounds
+        occ_ts = float(rel_span.start)
+        occ_end_ts = float(rel_span.end) if rel_span.end is not None else occ_ts
+    elif occ_end_ts is None:
+        occ_end_ts = occ_ts
 
     taboo_flag = 1 if (role == "user" and clean and is_taboo(clean)) else 0
     constraint_flag = 1 if (role == "user" and clean and is_constraint(clean)) else 0
@@ -202,8 +212,10 @@ def ingest_conversational_turn(
     if supersede is not None and role == "user" and clean:
         slot_key, slot_val = _extract_turn_slot(clean, eff_speaker)
 
-    # 4. Single-transaction atomic write: raw_turns + raw_turns_fts + turn_vectors + exact_identifiers + slot supersede
+    # 4. Single-transaction atomic write: raw_turns + raw_turns_fts + turn_vectors + exact_identifiers + scoped slot supersede
     superseded_ids: list[str] = []
+    current_superseded_by: int | None = None
+    historical_backfill = False
     with engine.store.transaction():
         turn_id = engine.store.append_raw_turn(
             raw_text,
@@ -219,6 +231,7 @@ def ingest_conversational_turn(
             valid_from=valid_from_ts,
             expires_at=expires_at_ts,
             occurrence_start=occ_ts,
+            occurrence_end=occ_end_ts,
             slot_key=slot_key,
             slot_value=slot_val,
             content_hash_val=chash,
@@ -230,25 +243,19 @@ def ingest_conversational_turn(
             fts_source=indexed_text or clean,
         )
 
-        # Lightweight slot-level supersede directly on raw_turns
+        # Scoped full-timeline slot supersede reconciliation (handles both forward updates & out-of-order backfills)
         if slot_key and slot_val is not None:
-            slot_ts = float(occ_ts if occ_ts is not None else eff_event)
-            older_rows = engine.store.conn.execute(
-                """SELECT turn_id, slot_value, occurrence_start, event_ts
-                   FROM raw_turns
-                   WHERE user_id=? AND agent_id=? AND slot_key=? AND status='active' AND turn_id <> ?
-                   ORDER BY event_ts ASC, turn_id ASC""",
-                (user_id, agent_id, slot_key, turn_id),
-            ).fetchall()
-            for orow in older_rows:
-                old_tid = int(orow["turn_id"])
-                old_ts = float(orow["occurrence_start"] if orow["occurrence_start"] is not None else orow["event_ts"])
-                if old_ts <= slot_ts and orow["slot_value"] != slot_val:
-                    engine.store.conn.execute(
-                        "UPDATE raw_turns SET status='superseded', valid_until=?, superseded_by=? WHERE turn_id=?",
-                        (slot_ts, turn_id, old_tid),
-                    )
-                    superseded_ids.append(f"turn:{old_tid}")
+            reconciled = reconcile_slot_chain(
+                engine.store.conn,
+                user_id=user_id,
+                agent_id=agent_id,
+                scope_key=eff_scope,
+                slot_key=slot_key,
+                current_turn_id=turn_id,
+            )
+            superseded_ids = [f"turn:{old_tid}" for old_tid in reconciled["superseded_turn_ids"]]
+            current_superseded_by = reconciled["current_superseded_by"]
+            historical_backfill = bool(reconciled["historical_backfill"])
             # Mark any beliefs derived from superseded source turns as stale automatically
             if superseded_ids:
                 old_tids = [int(s.split(":", 1)[1]) for s in superseded_ids]
@@ -305,6 +312,11 @@ def ingest_conversational_turn(
         "facts": [],
         "operations": [{"action": "RAW_INSERT", "line_id": f"turn:{turn_id}", "turn_id": turn_id}],
         "superseded_fact_ids": superseded_ids,
+        "superseded_by": f"turn:{current_superseded_by}" if current_superseded_by is not None else None,
+        "historical_backfill": historical_backfill,
+        "scope_key": eff_scope,
+        "occurrence_start": occ_ts,
+        "occurrence_end": occ_end_ts,
         "track": "conversational",
         "raw_first": True,
         **({"secrets_redacted": redacted_kinds} if redacted_kinds else {}),

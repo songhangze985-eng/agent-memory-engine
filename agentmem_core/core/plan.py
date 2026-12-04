@@ -24,7 +24,7 @@ _HISTORICAL_BEFORE_CUE = re.compile(
     r"之前|原本|以前|原先|最初|修改前|刚开始",
     re.I,
 )
-_AS_OF_CUE = re.compile(r"\b(?:as\s+of|by\s+the\s+end\s+of|back\s+in|at\s+the\s+time\s+of)\b|截至", re.I)
+_AS_OF_CUE = re.compile(r"\b(?:as\s+of|by\s+the\s+end\s+of|back\s+in|at\s+the\s+time\s+of)\b|截至|当时|那时(?:候)?", re.I)
 _CHANGE_DIR_CUE = re.compile(r"\b(?:increase\s+or\s+decrease|increased\s+or\s+decreased|more\s+or\s+less|higher\s+or\s+lower|go\s+up\s+or\s+down)\b|增加还是减少|涨了还是跌了", re.I)
 _AGGREGATE_CUE = re.compile(
     r"\b(?:how many|how much|total|all|both|every|list|count|number of|altogether|combined|compared to|average)\b|"

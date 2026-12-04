@@ -4,9 +4,13 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
+from agentmem_core.chrono import TemporalSpan, _bounds, _month, resolve_temporal_spans
+from agentmem_core.core.scopes import ScopeChain, normalize_scope_key
 from agentmem_core.core.text import stem_terms
 
+_UTC = timezone.utc
 _DAY = 86400.0
 _NUM_WORDS = {
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
@@ -24,13 +28,22 @@ _REL_TODAY = re.compile(
     r"just\s+(?:finished|attended|read|bought|got|started|returned|came\s+back|completed))\b|今天|今晚",
     re.I,
 )
-_REL_YESTERDAY = re.compile(r"\byesterday\b|昨天", re.I)
+_REL_YESTERDAY = re.compile(r"\byesterday\b|\blast\s+night\b|昨天|昨晚", re.I)
+_REL_DAY_BEFORE_YESTERDAY = re.compile(r"\bthe\s+day\s+before\s+yesterday\b|前天", re.I)
 _REL_DAYS_AGO = re.compile(rf"\b({_NUM_EXPR})\s+days?\s+ago\b|(\d+)\s*天前", re.I)
 _REL_WEEKS_AGO = re.compile(rf"\b(?:about\s+)?({_NUM_EXPR})\s+weeks?\s+ago\b|(\d+)\s*周前", re.I)
 _REL_MONTHS_AGO = re.compile(rf"\b(?:about\s+)?(?:for\s+the\s+past\s+)?({_NUM_EXPR})\s+months?(?:\s+ago)?\b|(\d+)\s*个月前", re.I)
 _REL_YEARS_AGO = re.compile(rf"\b(?:about\s+)?(?:for\s+the\s+past\s+)?({_NUM_EXPR})\s+years?(?:\s+ago)?\b|(\d+)\s*年前", re.I)
-_REL_LAST_WEEK = re.compile(r"\blast\s+week\b|上周", re.I)
-_REL_LAST_MONTH = re.compile(r"\blast\s+month\b|上个月", re.I)
+_REL_LAST_WEEK = re.compile(r"\blast\s+week\b|上周(?![一二三四五六日天])", re.I)
+_REL_THIS_WEEK = re.compile(r"\bthis\s+week\b|(?:本周|这周)(?![一二三四五六日天])", re.I)
+_REL_LAST_MONTH = re.compile(r"\blast\s+month\b|上个?月", re.I)
+_REL_THIS_MONTH = re.compile(r"\bthis\s+month\b|(?:本|这个?)月", re.I)
+_REL_LAST_YEAR = re.compile(r"\blast\s+year\b|去年", re.I)
+_REL_NAMED_WEEKDAY_OR_ZH = re.compile(
+    r"\b(?:last|this|next)\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b|"
+    r"(?:上|这|本|下)周[一二三四五六日天]",
+    re.I,
+)
 
 # Explicit conversational state slot extractors (high precision — English + Chinese)
 _SLOT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
@@ -41,7 +54,7 @@ _SLOT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("weight_lost", re.compile(rf"\blost\s+({_NUM_EXPR})\s*(pounds?|lbs?|kg|kilograms?|斤|公斤)\b", re.I)),
     ("coffee_limit", re.compile(rf"\b(?:limit(?:ed)?\s+(?:myself\s+)?to|cut\s+(?:back|down)\s+to|increased\s+(?:my\s+)?limit\s+to|up\s+to)\s+({_NUM_EXPR})\s+cups?\s+of\s+coffee\b", re.I)),
     ("favorite", re.compile(r"\bmy\s+(?:new\s+|current\s+)?favorite\s+([a-z]{3,20})\s+is\s+([A-Za-z0-9\s'&-]{2,40}?)(?=[.,;!?\n]|$)", re.I)),
-    ("budget_scoped", re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12})的预算(?:改为|调整为|是|为)\s*\$?\s*(\d[\d,.]*)")),
+    ("budget_scoped", re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12})的?预算(?:改为|调整为|是|为)\s*\$?\s*(\d[\d,.]*)")),
     ("budget", re.compile(r"(?:预算(?:改为|调整为|是|为)|budget\s+(?:is|now|updated\s+to|changed\s+to))\s*\$?\s*(\d[\d,.]*)", re.I)),
     ("schedule_zh", re.compile(r"(?:每周([一二三四五六日天][^，。！？,!?]{0,8}?)(?:开|进行)([\u4e00-\u9fa5]{2,6})|([\u4e00-\u9fa5]{2,6})(?:改到|改成|改为|调整到|改在)([周每][一二三四五六日天][^，。！？,!?]{0,8}))")),
     ("schedule", re.compile(r"\b(?:moved|rescheduled|changed)\s+(?:the\s+|my\s+)?([a-z\s]{3,24}?)\s+to\s+([A-Za-z0-9:\s,]{2,28}?)(?=[.,;!?\n]|$)", re.I)),
@@ -87,36 +100,77 @@ def _parse_num(raw: str | None) -> float | None:
         return None
 
 
-def resolve_relative_occurrence(text: str, mention_ts: float | None) -> float | None:
-    """Resolve relative event expressions (e.g. 'today', 'yesterday', '3 weeks ago') against ``mention_ts``."""
+def _closed_span(start_dt: datetime, end_dt: datetime, precision: str, raw: str) -> TemporalSpan:
+    return TemporalSpan(start_dt.timestamp(), end_dt.timestamp() - 1.0, precision, raw)
+
+
+def resolve_relative_occurrence_span(text: str, mention_ts: float | None) -> TemporalSpan | None:
+    """Resolve relative event expressions into calendar-accurate UTC closed ``TemporalSpan`` intervals.
+
+    Uses real calendar boundaries (ISO Monday–Sunday weeks, 1st–last-day months, leap-year-aware
+    month/year arithmetic) instead of crude ``-7/-30/-365`` day approximations.
+    """
     if not text or mention_ts is None:
         return None
     ts = float(mention_ts)
-    if _REL_YESTERDAY.search(text):
-        return ts - 1.0 * _DAY
+    dt = datetime.fromtimestamp(ts, _UTC)
+    day = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if m := _REL_DAY_BEFORE_YESTERDAY.search(text):
+        s, e = _bounds(day - timedelta(days=2), "day")
+        return _closed_span(s, e, "day", m.group(0))
+    if m := _REL_YESTERDAY.search(text):
+        s, e = _bounds(day - timedelta(days=1), "day")
+        return _closed_span(s, e, "day", m.group(0))
     if m := _REL_DAYS_AGO.search(text):
         n = _parse_num(m.group(1) or m.group(2))
         if n is not None and 0 < n <= 3650:
-            return ts - n * _DAY
+            s, e = _bounds(day - timedelta(days=int(round(n))), "day")
+            return _closed_span(s, e, "day", m.group(0))
     if m := _REL_WEEKS_AGO.search(text):
         n = _parse_num(m.group(1) or m.group(2))
         if n is not None and 0 < n <= 520:
-            return ts - n * 7.0 * _DAY
+            s, e = _bounds(day - timedelta(weeks=int(round(n))), "day")
+            return _closed_span(s, e, "day", m.group(0))
     if m := _REL_MONTHS_AGO.search(text):
         n = _parse_num(m.group(1) or m.group(2))
         if n is not None and 0 < n <= 240:
-            return ts - n * 30.0 * _DAY
+            s, e = _bounds(_month(day, -int(round(n))), "day")
+            return _closed_span(s, e, "day", m.group(0))
     if m := _REL_YEARS_AGO.search(text):
         n = _parse_num(m.group(1) or m.group(2))
         if n is not None and 0 < n <= 100:
-            return ts - n * 365.0 * _DAY
-    if _REL_LAST_WEEK.search(text):
-        return ts - 7.0 * _DAY
-    if _REL_LAST_MONTH.search(text):
-        return ts - 30.0 * _DAY
-    if _REL_TODAY.search(text):
-        return ts
+            s, e = _bounds(_month(day, -12 * int(round(n))), "day")
+            return _closed_span(s, e, "day", m.group(0))
+    if m := _REL_NAMED_WEEKDAY_OR_ZH.search(text):
+        spans = resolve_temporal_spans(m.group(0), ts)
+        if spans and spans[0].start is not None:
+            return spans[0]
+    if m := _REL_LAST_WEEK.search(text):
+        s, e = _bounds(day - timedelta(weeks=1), "week")
+        return _closed_span(s, e, "week", m.group(0))
+    if m := _REL_THIS_WEEK.search(text):
+        s, e = _bounds(day, "week")
+        return _closed_span(s, e, "week", m.group(0))
+    if m := _REL_LAST_MONTH.search(text):
+        s, e = _bounds(_month(day, -1), "month")
+        return _closed_span(s, e, "month", m.group(0))
+    if m := _REL_THIS_MONTH.search(text):
+        s, e = _bounds(day, "month")
+        return _closed_span(s, e, "month", m.group(0))
+    if m := _REL_LAST_YEAR.search(text):
+        s, e = _bounds(_month(day, -12), "year")
+        return _closed_span(s, e, "year", m.group(0))
+    if m := _REL_TODAY.search(text):
+        _, e = _bounds(day, "day")
+        return TemporalSpan(ts, max(ts, e.timestamp() - 1.0), "day", m.group(0))
     return None
+
+
+def resolve_relative_occurrence(text: str, mention_ts: float | None) -> float | None:
+    """Resolve relative event expressions into their calendar-accurate UTC start timestamp."""
+    span = resolve_relative_occurrence_span(text, mention_ts)
+    return float(span.start) if (span is not None and span.start is not None) else None
 
 
 def _canonical_noun_head(phrase: str, full_text: str) -> str | None:
@@ -205,8 +259,103 @@ def extract_state_slot(text: str, speaker: str | None = None) -> ExtractedSlot |
     return None
 
 
+def reconcile_slot_chain(
+    conn,
+    *,
+    user_id: str,
+    agent_id: str,
+    scope_key: str,
+    slot_key: str,
+    current_turn_id: int | None = None,
+) -> dict:
+    """Reconcile the full chronological version chain for ``(user_id, agent_id, scope_key, slot_key)``.
+
+    Guarantees two invariants:
+      1. **Scope isolation**: Two projects/repos sharing the same ``slot_key`` never overwrite
+         each other's version chains in storage. Cross-scope precedence is resolved at read time.
+      2. **Out-of-order historical backfill**: Backfilling an older turn (or inserting a middle
+         version between two existing versions) stitches ``status``, ``valid_until``, and
+         ``superseded_by`` cleanly across the entire ordered timeline so both "what was true then"
+         and "what is true now" stay consistent.
+    """
+    eff_scope = normalize_scope_key(scope_key)
+    rows = conn.execute(
+        """SELECT turn_id, slot_value, occurrence_start, event_ts, status, valid_until, superseded_by
+           FROM raw_turns
+           WHERE user_id=? AND agent_id=? AND scope_key=? AND slot_key=? AND status IN ('active', 'superseded')
+           ORDER BY COALESCE(occurrence_start, event_ts) ASC, event_ts ASC, turn_id ASC""",
+        (user_id, agent_id, eff_scope, slot_key),
+    ).fetchall()
+
+    if len(rows) < 2:
+        return {
+            "superseded_turn_ids": [],
+            "restitched_turn_ids": [],
+            "current_superseded_by": None,
+            "historical_backfill": False,
+        }
+
+    def _row_ts(r) -> float:
+        return float(r["occurrence_start"] if r["occurrence_start"] is not None else r["event_ts"])
+
+    newly_superseded: list[int] = []
+    restitched: list[int] = []
+    current_sup_by: int | None = None
+
+    for idx, row in enumerate(rows):
+        tid = int(row["turn_id"])
+        val = row["slot_value"]
+        cur_ts = _row_ts(row)
+
+        next_diff = None
+        for nxt in rows[idx + 1 :]:
+            if nxt["slot_value"] != val and _row_ts(nxt) >= cur_ts:
+                next_diff = nxt
+                break
+
+        if next_diff is not None:
+            want_status = "superseded"
+            want_until = _row_ts(next_diff)
+            want_sup_by = int(next_diff["turn_id"])
+        else:
+            want_status = "active"
+            want_until = None
+            want_sup_by = None
+
+        prev_status = str(row["status"])
+        prev_until = float(row["valid_until"]) if row["valid_until"] is not None else None
+        prev_sup_by = int(row["superseded_by"]) if row["superseded_by"] is not None else None
+
+        changed = (
+            prev_status != want_status
+            or prev_sup_by != want_sup_by
+            or (
+                (prev_until is None) != (want_until is None)
+                or (prev_until is not None and want_until is not None and abs(prev_until - want_until) > 1e-6)
+            )
+        )
+        if changed:
+            conn.execute(
+                "UPDATE raw_turns SET status=?, valid_until=?, superseded_by=? WHERE turn_id=?",
+                (want_status, want_until, want_sup_by, tid),
+            )
+            restitched.append(tid)
+            if want_status == "superseded" and tid != current_turn_id and (prev_status != "superseded" or prev_sup_by != want_sup_by):
+                newly_superseded.append(tid)
+
+        if current_turn_id is not None and tid == current_turn_id and want_status == "superseded":
+            current_sup_by = want_sup_by
+
+    return {
+        "superseded_turn_ids": newly_superseded,
+        "restitched_turn_ids": restitched,
+        "current_superseded_by": current_sup_by,
+        "historical_backfill": current_sup_by is not None,
+    }
+
+
 class SlotSupersedeTracker:
-    """Tracks canonical state slots directly on ``raw_turns`` (zero extra side tables)."""
+    """Tracks canonical state slots directly on ``raw_turns`` (scoped by ``scope_key``, zero side tables)."""
 
     def __init__(self, store):
         self.store = store
@@ -232,8 +381,15 @@ class SlotSupersedeTracker:
         ).fetchall()
         return {f"turn:{int(r['superseded_by'])}" for r in trows if r["superseded_by"] is not None}
 
-    def chain_for_facts(self, fact_ids: list[str], *, user_id: str = "default", agent_id: str | tuple[str, ...] | list[str] = "default") -> dict[str, list[dict]]:
-        """Return ordered slot-revision chains ``slot_key -> [oldest..newest]`` touching any of ``fact_ids``."""
+    def chain_for_facts(
+        self,
+        fact_ids: list[str],
+        *,
+        user_id: str = "default",
+        agent_id: str | tuple[str, ...] | list[str] = "default",
+        scope_chain: ScopeChain | None = None,
+    ) -> dict[str, list[dict]]:
+        """Return ordered scoped slot-revision chains ``[oldest..newest]`` touching any of ``fact_ids``."""
         from agentmem_core.storage.raw_first import _agent_sql
 
         ids = list(dict.fromkeys(fact_ids))
@@ -249,29 +405,40 @@ class SlotSupersedeTracker:
         if turn_ids:
             ph = ",".join("?" for _ in turn_ids)
             tslots = self.store.conn.execute(
-                f"""SELECT DISTINCT slot_key FROM raw_turns
+                f"""SELECT DISTINCT scope_key, slot_key FROM raw_turns
                     WHERE user_id=? AND {a_clause} AND slot_key IS NOT NULL AND turn_id IN ({ph})""",
                 (user_id, *a_args, *turn_ids),
             ).fetchall()
+            eff_chain = ScopeChain.coerce(scope_chain)
             for srow in tslots:
+                scope_k = normalize_scope_key(srow["scope_key"])
+                if eff_chain is not None and not eff_chain.contains(scope_k):
+                    continue
                 skey = srow["slot_key"]
                 members = self.store.conn.execute(
-                    f"""SELECT turn_id, text, event_ts, mention_time, occurrence_start, status, slot_key, slot_value, superseded_by
+                    f"""SELECT turn_id, text, event_ts, mention_time, occurrence_start, occurrence_end,
+                               status, scope_key, slot_key, slot_value, valid_until, superseded_by
                         FROM raw_turns
-                        WHERE user_id=? AND {a_clause} AND slot_key=? AND status != 'deleted'
-                        ORDER BY COALESCE(occurrence_start, event_ts) ASC, turn_id ASC""",
-                    (user_id, *a_args, skey),
+                        WHERE user_id=? AND {a_clause} AND scope_key=? AND slot_key=? AND status != 'deleted'
+                        ORDER BY COALESCE(occurrence_start, event_ts) ASC, event_ts ASC, turn_id ASC""",
+                    (user_id, *a_args, scope_k, skey),
                 ).fetchall()
                 if len(members) >= 2:
-                    chains[skey] = [
+                    chain_key = f"{scope_k}|{skey}" if skey in chains else skey
+                    chains[chain_key] = [
                         {
                             "fact_id": f"turn:{int(m['turn_id'])}",
                             "plain": m["text"],
                             "event_time_start": float(m["event_ts"]),
                             "event_ts": float(m["occurrence_start"] if m["occurrence_start"] is not None else m["event_ts"]),
+                            "occurrence_start": float(m["occurrence_start"]) if m["occurrence_start"] is not None else None,
+                            "occurrence_end": float(m["occurrence_end"]) if m["occurrence_end"] is not None else None,
+                            "valid_until": float(m["valid_until"]) if m["valid_until"] is not None else None,
                             "status": m["status"],
+                            "scope_key": scope_k,
                             "slot_key": m["slot_key"],
                             "slot_value": m["slot_value"],
+                            "superseded_by": m["superseded_by"],
                             "source_turn_ids": [int(m["turn_id"])],
                         }
                         for m in members
