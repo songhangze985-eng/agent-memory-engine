@@ -294,7 +294,12 @@ def unified_assemble(
             seen_turns.add(int(tid))
 
     qplan = effective_recall.get("query_plan")
-    if supersede is not None and qplan is not None and (qplan.is_historical or qplan.change_direction_ask):
+    if (
+        supersede is not None
+        and qplan is not None
+        and (qplan.is_historical or qplan.change_direction_ask)
+        and (qplan.explicit_as_of is None or qplan.change_direction_ask)
+    ):
         chains = supersede.chain_for_facts(list(seen_fact_ids), user_id=user_id, agent_id=agent_id, scope_chain=scope_chain)
         for skey, members in chains.items():
             for member in members:
