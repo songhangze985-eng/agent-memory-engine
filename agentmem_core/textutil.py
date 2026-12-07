@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from typing import Any, Callable
 
 _CN_NUM = {
     "零": 0,
@@ -50,6 +51,73 @@ def estimate_tokens(text: str) -> int:
 def token_units(text: str) -> int:
     """Count quarter-token units so concatenation rounds only once."""
     return len(text) + 3 * len(re.findall(r"[\u4e00-\u9fff]", text)) if text else 0
+
+
+TokenCounter = Callable[[str], int]
+
+
+def resolve_token_counter(tokenizer: Any = None) -> tuple[TokenCounter, str]:
+    """Resolve a target token counter from ``None`` (heuristic), a callable, a tokenizer object, or a tiktoken name."""
+    if tokenizer is None:
+        return estimate_tokens, "heuristic_char_v1"
+    if callable(tokenizer) and not hasattr(tokenizer, "encode"):
+        name = getattr(tokenizer, "__name__", type(tokenizer).__name__)
+
+        def _call(text: str) -> int:
+            return int(tokenizer(text)) if text else 0
+
+        return _call, str(name)
+    if hasattr(tokenizer, "encode") and callable(tokenizer.encode):
+        name = getattr(tokenizer, "name", type(tokenizer).__name__)
+
+        def _enc(text: str) -> int:
+            return len(tokenizer.encode(text)) if text else 0
+
+        return _enc, str(name)
+    if isinstance(tokenizer, str):
+        spec = tokenizer.strip()
+        if not spec or spec == "heuristic":
+            return estimate_tokens, "heuristic_char_v1"
+        raw_name = spec.split(":", 1)[1] if spec.startswith("tiktoken:") else spec
+        try:
+            import tiktoken  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(f"Tokenizer {tokenizer!r} requires optional dependency 'tiktoken'") from exc
+        try:
+            enc = tiktoken.encoding_for_model(raw_name)
+        except KeyError:
+            enc = tiktoken.get_encoding(raw_name)
+        return (lambda text: len(enc.encode(text)) if text else 0), f"tiktoken:{enc.name}"
+    raise TypeError(f"unsupported tokenizer specification: {type(tokenizer).__name__}")
+
+
+def trim_to_token_budget(text: str, max_tokens: int, counter: TokenCounter = estimate_tokens) -> str:
+    """Hard-trim ``text`` so ``counter(result) <= max_tokens`` is strictly guaranteed."""
+    if not text or max_tokens <= 0:
+        return ""
+    if counter(text) <= max_tokens:
+        return text
+    # Prefer keeping intact leading lines before falling back to character binary search
+    lines = text.splitlines()
+    if len(lines) > 1:
+        lo_l, hi_l = 0, len(lines)
+        while lo_l < hi_l:
+            mid = (lo_l + hi_l + 1) // 2
+            candidate = "\n".join(lines[:mid]).rstrip()
+            if counter(candidate) <= max_tokens:
+                lo_l = mid
+            else:
+                hi_l = mid - 1
+        if lo_l > 0:
+            return "\n".join(lines[:lo_l]).rstrip()
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if counter(text[:mid].rstrip()) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip()
 
 
 # 第N次 … 之前/以前. One phrase so time parsing and revision travel stay aligned.

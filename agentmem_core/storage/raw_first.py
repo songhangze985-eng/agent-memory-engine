@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS raw_turns (
     ingest_ts REAL NOT NULL,
     mention_time REAL,
     occurrence_start REAL,
+    occurrence_end REAL,
     token_count INTEGER NOT NULL DEFAULT 0,
     scope_key TEXT NOT NULL DEFAULT 'global',
     override_key TEXT NOT NULL DEFAULT '',
@@ -82,6 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_rt_event_ts ON raw_turns(user_id, agent_id, event
 CREATE INDEX IF NOT EXISTS idx_rt_hash ON raw_turns(user_id, agent_id, session_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_rt_idem ON raw_turns(user_id, agent_id, idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_rt_slot ON raw_turns(user_id, agent_id, slot_key, status);
+CREATE INDEX IF NOT EXISTS idx_rt_slot_scope ON raw_turns(user_id, agent_id, scope_key, slot_key, status);
 
 CREATE TABLE IF NOT EXISTS memory_rules (
     id TEXT PRIMARY KEY,
@@ -364,6 +366,9 @@ class RawFirstStore(WorkspaceStateMixin):
                 "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;" + _SQLITE_SCHEMA
             )
             cur_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            existing_rt_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
+            if "occurrence_end" not in existing_rt_cols:
+                self.conn.execute("ALTER TABLE raw_turns ADD COLUMN occurrence_end REAL")
             existing_mr_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(memory_rules)").fetchall()}
             for col_name, col_ddl in (
                 ("tier", "TEXT NOT NULL DEFAULT 'hot'"),
@@ -932,6 +937,7 @@ class RawFirstStore(WorkspaceStateMixin):
         valid_from=None,
         expires_at=None,
         occurrence_start=None,
+        occurrence_end=None,
         slot_key=None,
         slot_value=None,
         content_hash_val="",
@@ -958,11 +964,11 @@ class RawFirstStore(WorkspaceStateMixin):
         cursor = self.conn.execute(
             """INSERT INTO raw_turns(
                    user_id, agent_id, session_id, role, speaker, text, step_tag,
-                   event_ts, ingest_ts, mention_time, occurrence_start, token_count,
+                   event_ts, ingest_ts, mention_time, occurrence_start, occurrence_end, token_count,
                    scope_key, override_key, status, valid_from, valid_until, expires_at,
                    slot_key, slot_value, superseded_by, content_hash, idempotency_key,
                    is_taboo, is_constraint, preference_json, metadata_json
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?,NULL,?,?,?,NULL,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?,?,?,?,?,?)""",
             (
                 eff_scope[0],
                 eff_scope[1],
@@ -975,6 +981,7 @@ class RawFirstStore(WorkspaceStateMixin):
                 eff_ingest,
                 eff_mention,
                 occurrence_start,
+                occurrence_end if occurrence_end is not None else occurrence_start,
                 tokens,
                 scope_key,
                 override_key,
@@ -1485,8 +1492,10 @@ class RawFirstStore(WorkspaceStateMixin):
                 return []
             if row["slot_key"]:
                 rows = self.conn.execute(
-                    f"SELECT * FROM raw_turns WHERE {where} AND slot_key=? AND status!='deleted' ORDER BY event_ts ASC, turn_id ASC",
-                    (*args, row["slot_key"]),
+                    f"""SELECT * FROM raw_turns
+                        WHERE {where} AND scope_key=? AND slot_key=? AND status!='deleted'
+                        ORDER BY COALESCE(occurrence_start, event_ts) ASC, turn_id ASC""",
+                    (*args, row["scope_key"], row["slot_key"]),
                 ).fetchall()
                 return [dict(r) for r in rows]
             return [dict(row)]

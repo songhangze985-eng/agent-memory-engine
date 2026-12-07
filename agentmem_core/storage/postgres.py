@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS raw_turns (
     ingest_ts DOUBLE PRECISION NOT NULL,
     mention_time DOUBLE PRECISION,
     occurrence_start DOUBLE PRECISION,
+    occurrence_end DOUBLE PRECISION,
     token_count INTEGER NOT NULL DEFAULT 0,
     scope_key TEXT NOT NULL DEFAULT 'global',
     override_key TEXT NOT NULL DEFAULT '',
@@ -57,6 +58,7 @@ CREATE INDEX IF NOT EXISTS idx_rt_event_ts ON raw_turns(user_id, agent_id, event
 CREATE INDEX IF NOT EXISTS idx_rt_hash ON raw_turns(user_id, agent_id, session_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_rt_idem ON raw_turns(user_id, agent_id, idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_rt_slot ON raw_turns(user_id, agent_id, slot_key, status);
+CREATE INDEX IF NOT EXISTS idx_rt_slot_scope ON raw_turns(user_id, agent_id, scope_key, slot_key, status);
 
 CREATE TABLE IF NOT EXISTS memory_rules (
     id TEXT PRIMARY KEY,
@@ -435,6 +437,10 @@ class PostgresStore(RawFirstStore):
             clean = stmt.strip()
             if clean:
                 self.conn.execute(clean)
+        self.conn.execute("ALTER TABLE raw_turns ADD COLUMN IF NOT EXISTS occurrence_end DOUBLE PRECISION")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rt_slot_scope ON raw_turns(user_id, agent_id, scope_key, slot_key, status)"
+        )
 
         lexical = self._lexical_engine()
         if lexical == "pg_search":

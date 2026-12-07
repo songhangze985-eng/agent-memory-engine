@@ -52,8 +52,8 @@ def test_recency_disabled_on_historical_and_temporal_queries():
 
 def test_relative_occurrence_temporal_order_and_days_ago():
     base = parse_session_clock("2023-05-27")
-    assert abs(resolve_relative_occurrence("I attended a cultural festival yesterday.", base) - (base - 86400.0)) < 1.0
-    assert abs(resolve_relative_occurrence("I have been taking Spanish classes for the past three months.", base) - (base - 90 * 86400.0)) < 1.0
+    assert abs(resolve_relative_occurrence("I attended a cultural festival yesterday.", base) - parse_session_clock("2023-05-26")) < 1.0
+    assert abs(resolve_relative_occurrence("I have been taking Spanish classes for the past three months.", base) - parse_session_clock("2023-02-27")) < 1.0
 
     engine = UnifiedMemoryEngine(":memory:")
     try:

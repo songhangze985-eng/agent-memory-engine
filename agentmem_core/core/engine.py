@@ -209,11 +209,13 @@ class UnifiedMemoryEngine:
         profile: str | Path | MemoryProfile | None = None,
         calculator=None,
         redact_secrets: bool = True,
+        token_counter=None,
         **engine_kwargs,
     ):
         self.default_profile = load_profile(profile)
         self.config = config or self.default_profile.recall
         self.redact_secrets = bool(redact_secrets)
+        self.token_counter = token_counter
         self.calculator = calculator if calculator is not None else (
             deterministic_calculate if self.config.enable_deterministic_calc else None
         )
@@ -854,6 +856,7 @@ class UnifiedMemoryEngine:
         drilldown_top_n: int = 2,
         drilldown_window: int = 0,
         config: RecallConfig | None = None,
+        token_counter=None,
         _trace: list[dict] | None = None,
     ) -> dict:
         spec = self._resolve_profile(profile)
@@ -903,6 +906,7 @@ class UnifiedMemoryEngine:
             drilldown_window=drilldown_window,
             disclosure=eff_disclosure,
             profile=spec,
+            token_counter=self.token_counter if token_counter is None else token_counter,
         )
 
     def _answer_from_context(self, query: str, bundle: dict) -> dict:
