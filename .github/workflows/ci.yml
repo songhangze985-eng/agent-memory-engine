@@ -14,7 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,server]" httpx
       - name: Tier 1 — Unit, Dual-Profile Contract, C1/C2/C3, Host & Hybrid Tests
         run: python3 -m pytest -q
       - name: Tier 1 — Deterministic Pass/Fail Regression Gates (exact, version, chrono, stress)

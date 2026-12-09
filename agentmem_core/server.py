@@ -301,7 +301,9 @@ def create_app(
     vfs_engine=None,
     unified_engine=None,
 ):
+    from agentmem_core.adapters.conversations import build_conversation_router
     from agentmem_core.adapters.http import build_unified_router
+    from agentmem_core.conversations import ConversationMemory
     from agentmem_core.compat.v1_shim import UnifiedV1Shim, UnifiedVFSShim, attach_v1_deprecation_middleware
     from agentmem_core.core import UnifiedMemoryEngine
     from agentmem_core.env import getenv_compat
@@ -315,6 +317,12 @@ def create_app(
             app.state.unified.llm = _wrap_llm_for_lock(app.state.unified.llm, lock)
             app.state.unified_owned = True
         return app.state.unified
+
+    def _get_conversation_memory(app) -> ConversationMemory:
+        if app.state.conversation_memory is None:
+            unified = _get_unified(app)
+            app.state.conversation_memory = ConversationMemory(unified.store, tokenizer=unified.token_counter)
+        return app.state.conversation_memory
 
     def _get_v1_shim(app) -> UnifiedV1Shim | None:
         if app.state.unified is not None:
@@ -367,6 +375,7 @@ def create_app(
         app.state.vfs_owned = False
         app.state.v1_shim = None
         app.state.vfs_shim = None
+        app.state.conversation_memory = None
         try:
             yield
         finally:
@@ -414,6 +423,7 @@ def create_app(
     app = FastAPI(title="Agent Memory Engine", lifespan=lifespan, dependencies=[Depends(authenticate)])
     attach_v1_deprecation_middleware(app)
     app.include_router(build_unified_router(lambda: _get_unified(app), lock, authorize=_authorize))
+    app.include_router(build_conversation_router(_get_conversation_memory, lock, auth_required=authorizer.auth_required))
 
     @app.exception_handler(TenantAuthorizationError)
     async def forbidden_tenant(request, error):

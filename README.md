@@ -2,7 +2,9 @@
 
 `agentmem-core`（Python 导入 `agentmem_core`，兼容旧名 `memengine`）是一个面向 **LLM 长期对话** 与 **Coding Agent** 的**通用单核双时态记忆引擎**（`UnifiedMemoryEngine`）。
 
-整个系统只有**一个统一核心与单一事实层**，零 `if profile == ...` 分支：对话记忆（`conversational`）、编程记忆（`coding`）与项目混合记忆（`hybrid`）完全通过声明式 YAML 配置（[profiles/](profiles/)）和分层作用域链（`ScopeChain`）驱动，并通过标准 **MCP stdio 服务**与原生宿主适配器支持 **Claude Code (`cc`)、OpenAI Codex CLI (`codex`)、OpenCode** 及任意 MCP/HTTP/CLI 客户端。
+构建个人 Agent 产品可使用 [多角色会话记忆 API](docs/CONVERSATION_MEMORY.md)，支持角色私聊、群共享记忆、字段级画像授权与上下文预算。
+
+通用记忆接口使用**统一核心与事实层**，零 `if profile == ...` 分支：对话记忆（`conversational`）、编程记忆（`coding`）与项目混合记忆（`hybrid`）完全通过声明式 YAML 配置（[profiles/](profiles/)）和分层作用域链（`ScopeChain`）驱动，并通过标准 **MCP stdio 服务**与原生宿主适配器支持 **Claude Code (`cc`)、OpenAI Codex CLI (`codex`)、OpenCode** 及任意 MCP/HTTP/CLI 客户端。
 
 > **包名与 API 迁移说明**：为解决历史包名 `memengine` 与 WWW'25 `MemEngine` 重名问题，发行包已正式更名为 `agentmem-core`（导入 `agentmem_core`，CLI `agentmem-core` / `agentmem`，环境变量 `AGENTMEM_CORE_*`）。旧导入 `memengine` 及旧 HTTP 路由 `/v1/*`、`/v2/vfs/*` 均通过透明 shim 转发到单一 `UnifiedMemoryEngine`（返回 `Deprecation: true` 与 `Sunset: 2027-06-01`），详见文末迁移时间表与 [docs/RENAME_PLAN.md](docs/RENAME_PLAN.md)。
 
