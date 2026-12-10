@@ -7,6 +7,7 @@ import json
 from secrets import token_hex
 import time
 
+from agentmem_core.conversation_decisions import DecisionTool, ScopedTool, ToolScope
 from agentmem_core.conversation_retrieval import canonical_json, lexical_score, pack_context, search_terms
 from agentmem_core.storage.postgres import PostgresStore
 from agentmem_core.textutil import resolve_token_counter, tokenize_for_fts
@@ -121,6 +122,21 @@ CREATE TABLE IF NOT EXISTS chat_context_exclusions (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_memory_provenance
     ON chat_memories (owner_id, source_conversation_id, source_message_id);
+CREATE INDEX IF NOT EXISTS idx_chat_message_revision ON chat_messages (owner_id, revision);
+CREATE TABLE IF NOT EXISTS chat_decision_policies (
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    PRIMARY KEY (owner_id, conversation_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS chat_decision_messages (
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    PRIMARY KEY (owner_id, conversation_id, message_id)
+);
 """
 
 
@@ -137,11 +153,30 @@ _VISIBLE_MESSAGE = """NOT EXISTS (
     WHERE x.owner_id=chat_messages.owner_id AND x.conversation_id=chat_messages.conversation_id
       AND x.message_id=chat_messages.message_id
 )"""
+_DECISION_MARKER = """(
+    SELECT d.tool_name FROM chat_decision_messages d
+    WHERE d.owner_id=chat_messages.owner_id AND d.conversation_id=chat_messages.conversation_id
+      AND d.message_id=chat_messages.message_id
+) AS decision_tool"""
 _RECEIPT_TTL = 900
 
 
+def _context_message(row):
+    item = dict(row)
+    if item["decision_tool"] is None:
+        del item["decision_tool"]
+    return item
+
+
 class ConversationMemory:
-    def __init__(self, store, *, tokenizer=None):
+    def __init__(self, store, *, tokenizer=None, tools=None):
+        self.tools = dict(tools or {})
+        self.decision_memory_rules = {}
+        for tool in self.tools.values():
+            if isinstance(tool, DecisionTool):
+                if tool.memory_key in self.decision_memory_rules:
+                    raise ValueError("decision tools must have distinct memory keys")
+                self.decision_memory_rules[tool.memory_key] = tool
         self.store = store
         self.db = store.conn
         self.count_tokens, self.tokenizer_name = resolve_token_counter(tokenizer)
@@ -343,14 +378,67 @@ class ConversationMemory:
             raise ConversationConflict("context is stale or belongs to another role or conversation")
         return role, json.loads(receipt["sources_json"])
 
-    def dispatch_tool(self, owner_id, conversation_id, agent_id, context_token, name, arguments, *, handlers):
+    def _decision_policy(self, scope):
+        row = self.db.execute(
+            """SELECT tool_name FROM chat_decision_policies
+               WHERE owner_id=? AND conversation_id=? AND agent_id=?""",
+            (scope.owner_id, scope.conversation_id, scope.agent_id),
+        ).fetchone()
+        return row["tool_name"] if row else None
+
+    def set_decision_policy(self, owner_id, conversation_id, agent_id, tool_name):
+        scope = ToolScope(owner_id, conversation_id, agent_id)
+        with self._workspace(owner_id):
+            conversation = self._conversation(owner_id, conversation_id)
+            self._audience_floor(owner_id, conversation_id, conversation, agent_id)
+            if tool_name is not None:
+                tools = self._role(owner_id, agent_id)["tools"]
+                if tool_name not in tools or not isinstance(self.tools.get(tool_name), DecisionTool):
+                    raise PermissionError("decision tool is not authorized for this role")
+            if tool_name == self._decision_policy(scope):
+                return
+            if tool_name is None:
+                self.db.execute(
+                    "DELETE FROM chat_decision_policies WHERE owner_id=? AND conversation_id=? AND agent_id=?",
+                    (owner_id, conversation_id, agent_id),
+                )
+            else:
+                self.db.execute(
+                    """INSERT INTO chat_decision_policies (owner_id, conversation_id, agent_id, tool_name)
+                       VALUES (?, ?, ?, ?) ON CONFLICT (owner_id, conversation_id, agent_id)
+                       DO UPDATE SET tool_name=excluded.tool_name""",
+                    (owner_id, conversation_id, agent_id, tool_name),
+                )
+            self._advance(owner_id, ("conversation", conversation_id))
+
+    def _decision_tool(self, scope, role):
+        name = self._decision_policy(scope)
+        tool = self.tools.get(name)
+        if name is None or name not in role["tools"] or not isinstance(tool, DecisionTool):
+            raise PermissionError("decision tool is not authorized for this role")
+        return name, tool
+
+    def dispatch_tool(self, owner_id, conversation_id, agent_id, context_token, name, arguments, *, handlers=None):
         """Run a trusted host handler under the same authorization fence as publication."""
+        scope = ToolScope(owner_id, conversation_id, agent_id)
+        registry = self.tools if handlers is None else handlers
         with self._workspace(owner_id):
             conversation = self._conversation(owner_id, conversation_id)
             role, _ = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
-            if name not in role["tools"] or name not in handlers:
-                raise PermissionError("tool is not authorized for this role")
-            return handlers[name](arguments)
+            handler = registry.get(name)
+            if (name not in role["tools"] or handler is None
+                    or isinstance(handler, DecisionTool) or isinstance(self.tools.get(name), DecisionTool)):
+                raise PermissionError("tool is not authorized for general execution")
+            if isinstance(handler, ScopedTool):
+                return handler.run(scope, arguments)
+            return handler(arguments)
+
+    def _stored_message(self, owner_id, conversation_id, message_id):
+        return self.db.execute(
+            """SELECT seq, agent_id, body, deleted FROM chat_messages
+               WHERE owner_id=? AND conversation_id=? AND message_id=?""",
+            (owner_id, conversation_id, message_id),
+        ).fetchone()
 
     def append_message(self, owner_id, conversation_id, message_id, *, text, agent_id=None, context_token=None):
         if not text.strip():
@@ -359,11 +447,12 @@ class ConversationMemory:
             conversation = self._conversation(owner_id, conversation_id)
             if agent_id is not None:
                 self._audience_floor(owner_id, conversation_id, conversation, agent_id)
-            previous = self.db.execute(
-                """SELECT seq, agent_id, body, deleted FROM chat_messages
-                   WHERE owner_id=? AND conversation_id=? AND message_id=?""",
-                (owner_id, conversation_id, message_id),
-            ).fetchone()
+                scope = ToolScope(owner_id, conversation_id, agent_id)
+                tools = self._role(owner_id, agent_id)["tools"]
+                if (self._decision_policy(scope) is not None
+                        or any(isinstance(self.tools.get(name), DecisionTool) for name in tools)):
+                    raise PermissionError("this role publishes through the decision endpoint")
+            previous = self._stored_message(owner_id, conversation_id, message_id)
             if previous is not None:
                 if previous["deleted"] or (previous["agent_id"], previous["body"]) != (agent_id, text):
                     raise ConversationConflict("message ID is already in use")
@@ -371,26 +460,30 @@ class ConversationMemory:
             sources = []
             if agent_id is not None:
                 _, sources = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
-            seq = conversation["last_seq"] + 1
-            self.db.execute(
-                """INSERT INTO chat_messages (owner_id, conversation_id, message_id, seq, revision, agent_id, body, search_text)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (owner_id, conversation_id, message_id, seq, workspace["revision"] + 1, agent_id, text,
-                 f" {tokenize_for_fts(text)} "),
+            return self._write_message(owner_id, conversation_id, conversation, message_id, text, agent_id,
+                                       workspace["revision"], sources)
+
+    def _write_message(self, owner_id, conversation_id, conversation, message_id, text, agent_id, revision, sources):
+        seq = conversation["last_seq"] + 1
+        self.db.execute(
+            """INSERT INTO chat_messages (owner_id, conversation_id, message_id, seq, revision, agent_id, body, search_text)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (owner_id, conversation_id, message_id, seq, revision + 1, agent_id, text,
+             f" {tokenize_for_fts(text)} "),
+        )
+        self.db.execute(
+            "UPDATE chat_conversations SET last_seq=? WHERE owner_id=? AND conversation_id=?",
+            (seq, owner_id, conversation_id),
+        )
+        if sources:
+            self.db.executemany(
+                """INSERT INTO chat_reply_sources (
+                       owner_id, source_conversation_id, source_message_id, conversation_id, message_id
+                   ) VALUES (?, ?, ?, ?, ?)""",
+                [(owner_id, source_id, source_msg, conversation_id, message_id) for source_id, source_msg in sources],
             )
-            self.db.execute(
-                "UPDATE chat_conversations SET last_seq=? WHERE owner_id=? AND conversation_id=?",
-                (seq, owner_id, conversation_id),
-            )
-            if sources:
-                self.db.executemany(
-                    """INSERT INTO chat_reply_sources (
-                           owner_id, source_conversation_id, source_message_id, conversation_id, message_id
-                       ) VALUES (?, ?, ?, ?, ?)""",
-                    [(owner_id, source_id, source_msg, conversation_id, message_id) for source_id, source_msg in sources],
-                )
-            self._advance(owner_id, ("conversation", conversation_id))
-            return {"message_id": message_id, "seq": seq, "replayed": False}
+        self._advance(owner_id, ("conversation", conversation_id))
+        return {"message_id": message_id, "seq": seq, "replayed": False}
 
     def delete_message(self, owner_id, conversation_id, message_id):
         with self._workspace(owner_id) as workspace:
@@ -410,52 +503,160 @@ class ConversationMemory:
                 self._advance(owner_id, *touched, self._memory_dependency(conversation_id, conversation))
             return bool(change.rowcount)
 
+    def _memory_source(self, owner_id, conversation_id, message_id):
+        source = self.db.execute(
+            """SELECT seq, revision, agent_id, body FROM chat_messages
+               WHERE owner_id=? AND conversation_id=? AND message_id=? AND deleted=0""",
+            (owner_id, conversation_id, message_id),
+        ).fetchone()
+        if source is None:
+            raise ConversationNotFound("memory source must be a visible message in this conversation")
+        if self._excluded(owner_id, conversation_id, message_id):
+            raise ConversationConflict("memory source has been excluded from model context")
+        return source
+
+    def _excluded(self, owner_id, conversation_id, message_id):
+        return self.db.execute(
+            "SELECT 1 FROM chat_context_exclusions WHERE owner_id=? AND conversation_id=? AND message_id=?",
+            (owner_id, conversation_id, message_id),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _source_subject(tool, source):
+        return tool.subject(source["body"]) if source["agent_id"] is None else None
+
     def put_memory(self, owner_id, conversation_id, key, *, value, source_message_id):
         if not value.strip():
             raise ValueError("memory value must contain visible content")
         with self._workspace(owner_id):
             conversation = self._conversation(owner_id, conversation_id)
-            scope_id = conversation["agent_id"] or conversation_id
-            source = self.db.execute(
-                """SELECT seq, revision FROM chat_messages
-                   WHERE owner_id=? AND conversation_id=? AND message_id=? AND deleted=0""",
-                (owner_id, conversation_id, source_message_id),
-            ).fetchone()
-            if source is None:
-                raise ConversationNotFound("memory source must be a visible message in this conversation")
-            if self.db.execute(
-                "SELECT 1 FROM chat_context_exclusions WHERE owner_id=? AND conversation_id=? AND message_id=?",
-                (owner_id, conversation_id, source_message_id),
-            ).fetchone():
-                raise ConversationConflict("memory source has been excluded from model context")
-            identity = (owner_id, conversation["kind"], scope_id, key)
-            previous = self.db.execute(
-                """SELECT value, revision, deleted FROM chat_memories
-                   WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""",
-                identity,
-            ).fetchone()
-            if previous is not None and source["revision"] <= previous["revision"]:
-                if source["revision"] == previous["revision"] and not previous["deleted"] and previous["value"] == value:
-                    return
-                raise ConversationConflict("memory update requires a newer source message")
+            self._put_memory(owner_id, conversation_id, conversation, key, value, source_message_id)
+
+    def _put_memory(self, owner_id, conversation_id, conversation, key, value, source_message_id):
+        scope_id = conversation["agent_id"] or conversation_id
+        source = self._memory_source(owner_id, conversation_id, source_message_id)
+        rule = self.decision_memory_rules.get(key)
+        if rule is not None and self._source_subject(rule, source) != value:
+            raise PermissionError("decision evidence must match the original user declaration")
+        identity = (owner_id, conversation["kind"], scope_id, key)
+        previous = self.db.execute(
+            """SELECT value, revision, deleted FROM chat_memories
+               WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""",
+            identity,
+        ).fetchone()
+        if previous is not None and source["revision"] <= previous["revision"]:
+            if source["revision"] == previous["revision"] and not previous["deleted"] and previous["value"] == value:
+                return
+            raise ConversationConflict("memory update requires a newer source message")
+        self.db.execute(
+            """INSERT INTO chat_memories
+               (owner_id, kind, scope_id, memory_key, value, search_text, source_conversation_id,
+                source_message_id, source_seq, revision)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (owner_id, kind, scope_id, memory_key) DO UPDATE SET value=excluded.value,
+                 search_text=excluded.search_text, source_conversation_id=excluded.source_conversation_id,
+                 source_message_id=excluded.source_message_id, source_seq=excluded.source_seq,
+                 revision=excluded.revision, deleted=0""",
+            (*identity, value, f" {tokenize_for_fts(f'{key} {value}')} ", conversation_id,
+             source_message_id, source["seq"], source["revision"]),
+        )
+        self.db.execute(
+            """INSERT INTO chat_memory_sources (owner_id, kind, scope_id, memory_key, conversation_id, message_id)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            (*identity, conversation_id, source_message_id),
+        )
+        self._advance(owner_id, self._memory_dependency(conversation_id, conversation))
+
+    def collect_decision_evidence(self, owner_id, conversation_id, agent_id, context_token, source_message_id,
+                                  *, proposed_value=None):
+        scope = ToolScope(owner_id, conversation_id, agent_id)
+        with self._workspace(owner_id):
+            conversation = self._conversation(owner_id, conversation_id)
+            role, sources = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+            _, tool = self._decision_tool(scope, role)
+            if [conversation_id, source_message_id] not in sources:
+                raise PermissionError("decision evidence was not visible in this context")
+            source = self._memory_source(owner_id, conversation_id, source_message_id)
+            value = self._source_subject(tool, source)
+            if value is None or (proposed_value is not None and proposed_value != value):
+                raise PermissionError("decision evidence must match the original user declaration")
+            self._put_memory(owner_id, conversation_id, conversation, tool.memory_key, value, source_message_id)
+            return {"key": tool.memory_key, "value": value, "source_message_id": source_message_id}
+
+    def _decision_evidence(self, scope, conversation, first_seq, tool):
+        fact = self.db.execute(
+            """SELECT value, source_conversation_id, source_message_id, revision FROM chat_memories
+               WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=? AND source_seq>=? AND deleted=0""",
+            (scope.owner_id, conversation["kind"], conversation["agent_id"] or scope.conversation_id,
+             tool.memory_key, first_seq),
+        ).fetchone()
+        if fact is None:
+            return None
+        try:
+            source = self._memory_source(scope.owner_id, fact["source_conversation_id"], fact["source_message_id"])
+        except (ConversationNotFound, ConversationConflict):
+            return None
+        value = self._source_subject(tool, source)
+        return fact if value is not None and value == fact["value"] else None
+
+    def _has_unconfirmed_change(self, scope, conversation, first_seq, fact, tool):
+        if conversation["kind"] == "private":
+            visible = "c.kind='private' AND c.agent_id=?"
+            arguments = (scope.agent_id,)
+        else:
+            visible = "chat_messages.conversation_id=? AND chat_messages.seq>=?"
+            arguments = (scope.conversation_id, first_seq)
+        rows = self.db.execute(
+            f"""SELECT body FROM chat_messages
+                JOIN chat_conversations c ON c.owner_id=chat_messages.owner_id
+                  AND c.conversation_id=chat_messages.conversation_id
+                WHERE chat_messages.owner_id=? AND chat_messages.agent_id IS NULL
+                  AND chat_messages.revision>? AND chat_messages.deleted=0 AND {visible} AND {_VISIBLE_MESSAGE}
+                ORDER BY chat_messages.revision DESC""",
+            (scope.owner_id, fact["revision"], *arguments),
+        )
+        for row in rows:
+            value = tool.subject(row["body"])
+            if value is not None:
+                return value != fact["value"]
+        return False
+
+    def publish_decision(self, owner_id, conversation_id, agent_id, message_id, context_token):
+        scope = ToolScope(owner_id, conversation_id, agent_id)
+        with self._workspace(owner_id) as workspace:
+            conversation = self._conversation(owner_id, conversation_id)
+            first_seq = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
+            tool_name, tool = self._decision_tool(scope, self._role(owner_id, agent_id))
+            previous = self._stored_message(owner_id, conversation_id, message_id)
+            if previous is not None:
+                marker = self.db.execute(
+                    """SELECT tool_name FROM chat_decision_messages
+                       WHERE owner_id=? AND conversation_id=? AND message_id=?""",
+                    (owner_id, conversation_id, message_id),
+                ).fetchone()
+                if (marker is None or marker["tool_name"] != tool_name or previous["agent_id"] != agent_id
+                        or previous["deleted"] or previous["seq"] < first_seq
+                        or self._excluded(owner_id, conversation_id, message_id)):
+                    raise ConversationConflict("decision message ID is already in use or unavailable")
+                return {"message_id": message_id, "seq": previous["seq"], "replayed": True,
+                        "outcome": json.loads(previous["body"])}
+            self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+            fact = self._decision_evidence(scope, conversation, first_seq, tool)
+            if fact is not None and self._has_unconfirmed_change(scope, conversation, first_seq, fact, tool):
+                outcome = {"decision": "WAIT", "subject": None, "reason_code": "UNCONFIRMED_CHANGE",
+                           "reason": "存在更新的用户声明，等待确认。"}
+                fact = None
+            else:
+                outcome = tool.evaluate(scope, fact["value"] if fact is not None else None)
+            sources = [(fact["source_conversation_id"], fact["source_message_id"])] if fact is not None else []
+            published = self._write_message(owner_id, conversation_id, conversation, message_id,
+                                            canonical_json(outcome), agent_id, workspace["revision"], sources)
             self.db.execute(
-                """INSERT INTO chat_memories
-                   (owner_id, kind, scope_id, memory_key, value, search_text, source_conversation_id,
-                    source_message_id, source_seq, revision)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (owner_id, kind, scope_id, memory_key) DO UPDATE SET value=excluded.value,
-                     search_text=excluded.search_text, source_conversation_id=excluded.source_conversation_id,
-                     source_message_id=excluded.source_message_id, source_seq=excluded.source_seq,
-                     revision=excluded.revision, deleted=0""",
-                (*identity, value, f" {tokenize_for_fts(f'{key} {value}')} ", conversation_id,
-                 source_message_id, source["seq"], source["revision"]),
+                """INSERT INTO chat_decision_messages (owner_id, conversation_id, message_id, tool_name)
+                   VALUES (?, ?, ?, ?)""",
+                (owner_id, conversation_id, message_id, tool_name),
             )
-            self.db.execute(
-                """INSERT INTO chat_memory_sources (owner_id, kind, scope_id, memory_key, conversation_id, message_id)
-                   VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (*identity, conversation_id, source_message_id),
-            )
-            self._advance(owner_id, self._memory_dependency(conversation_id, conversation))
+            return {**published, "outcome": outcome}
 
     def _exclude_sources(self, owner_id, conversation_id, message_id, *, memory_identity=()):
         more_sources = ""
@@ -533,14 +734,14 @@ class ConversationMemory:
             return []
         score, patterns = lexical_score(terms)
         rows = self.db.execute(
-            f"""SELECT message_id, seq, agent_id, text FROM (
-                    SELECT message_id, seq, agent_id, body AS text, ({score}) AS score
+            f"""SELECT message_id, seq, agent_id, text, decision_tool FROM (
+                    SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER}, ({score}) AS score
                     FROM chat_messages WHERE owner_id=? AND conversation_id=? AND seq>=? AND seq<? AND deleted=0
                       AND {_VISIBLE_MESSAGE}
                 ) AS visible_history WHERE score>0 ORDER BY score DESC, (agent_id IS NULL) DESC, seq DESC LIMIT 8""",
             (*patterns, owner_id, conversation_id, first_seq, before_seq),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_context_message(row) for row in rows]
 
     def context(self, owner_id, conversation_id, agent_id, *, query="", token_budget=2048, recent_limit=24):
         if token_budget < 1 or recent_limit < 0:
@@ -550,8 +751,8 @@ class ConversationMemory:
             first_seq, role, profile, version = self._context_policy(
                 owner_id, conversation_id, conversation, agent_id,
             )
-            recent = [dict(row) for row in self.db.execute(
-                f"""SELECT message_id, seq, agent_id, body AS text FROM chat_messages
+            recent = [_context_message(row) for row in self.db.execute(
+                f"""SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER} FROM chat_messages
                     WHERE owner_id=? AND conversation_id=? AND seq>=? AND deleted=0 AND {_VISIBLE_MESSAGE}
                     ORDER BY seq DESC LIMIT ?""",
                 (owner_id, conversation_id, first_seq, recent_limit),
@@ -570,6 +771,7 @@ class ConversationMemory:
                 (conversation_id, item["message_id"]) for name in ("history", "messages") for item in packet[name]
             }
             sources.update((item["source_conversation_id"], item["source_message_id"]) for item in packet["memories"])
+            decision_tool = self._decision_policy(ToolScope(owner_id, conversation_id, agent_id))
             token = sha256(canonical_json([workspace["context_nonce"], token_hex(32)]).encode()).hexdigest()
             now = int(time.time())
             self.db.execute("DELETE FROM chat_context_receipts WHERE owner_id=? AND expires_at<=?", (owner_id, now))
@@ -584,4 +786,5 @@ class ConversationMemory:
             "context_token": token,
             "token_count": self.count_tokens(serialized),
             "tokenizer": self.tokenizer_name,
+            **({"decision_tool": decision_tool} if decision_tool else {}),
         }
