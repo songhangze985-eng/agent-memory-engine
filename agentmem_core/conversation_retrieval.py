@@ -2,6 +2,7 @@
 
 import json
 
+from agentmem_core.identifiers import extract_identifiers
 from agentmem_core.textutil import tokenize_for_fts, trim_to_token_budget
 
 
@@ -10,7 +11,9 @@ _ALIASES = (
     ("夜间", "晚班", "夜班", "night shift", "overnight"),
     ("值守", "守护", "值班", "on call", "on duty"),
     ("交接", "移交", "接手", "handoff", "handover"),
-    ("发版", "上线", "发布", "rollout", "release"),
+    ("发版", "上线", "发布", "launch", "rollout", "release"),
+    ("彩排", "演练", "rehearsal", "dry run"),
+    ("验收", "签收", "acceptance", "signoff"),
     ("撤回", "取消", "撤销", "revoke", "cancel"),
     ("复核", "复审", "二次审核", "second review", "double check"),
     ("合同", "协议", "合同书", "agreement", "contract"),
@@ -24,7 +27,9 @@ def _terms(text):
 
 
 def search_terms(query):
-    exact = _terms(query)[:20]
+    terms = _terms(query)
+    literal = (item.ident_norm for item in extract_identifiers(query) if item.ident_norm in terms)
+    exact = tuple(dict.fromkeys((*literal, *terms[:10], *terms[-10:])))[:20]
     normalized = query.casefold()
     expanded = dict.fromkeys(
         term
@@ -35,8 +40,8 @@ def search_terms(query):
     return [*((term, 2) for term in exact), *((term, 1) for term in list(expanded)[:12])]
 
 
-def lexical_score(terms):
-    expression = " + ".join(f"CASE WHEN search_text LIKE ? ESCAPE '!' THEN {weight} ELSE 0 END" for _, weight in terms)
+def lexical_score(terms, *, column="search_text"):
+    expression = " + ".join(f"CASE WHEN {column} LIKE ? ESCAPE '!' THEN {weight} ELSE 0 END" for _, weight in terms)
     escaped = (term.replace("!", "!!").replace("%", "!%").replace("_", "!_") for term, _ in terms)
     return expression or "0 * revision", tuple(f"% {term} %" for term in escaped)
 
@@ -51,10 +56,10 @@ def pack_context(role, profile, memories, history, recent, token_budget, *, coun
     if count(serialized) > token_budget:
         raise ValueError("token budget cannot fit the role configuration")
 
-    def add(section, item, *, prepend=False, limit=token_budget):
+    def add(section, item, *, limit=token_budget):
         nonlocal serialized
         items = packet[section]
-        index = 0 if prepend else len(items)
+        index = sum(turn["seq"] < item["seq"] for turn in items) if section == "messages" else len(items)
         items.insert(index, item)
         candidate = canonical_json(packet)
         if count(candidate) <= limit:
@@ -63,37 +68,47 @@ def pack_context(role, profile, memories, history, recent, token_budget, *, coun
         items.pop(index)
         return False
 
+    def excerpt(text, length):
+        # The last clause often carries the actual request.
+        half = length // 2
+        if half == 0:
+            return text[-length:] if length else ""
+        return f"{text[:length - half]} … {text[-half:]}"
+
+    def add_excerpt(section, item, field, limit):
+        record = {**item, "truncated": True}
+        original = record[field]
+
+        def cost(prefix):
+            candidate = {**record, field: excerpt(original, len(prefix))}
+            return count(canonical_json({**packet, section: [*packet[section], candidate]}))
+
+        shortened = trim_to_token_budget(original, limit, cost)
+        if shortened:
+            add(section, {**record, field: excerpt(original, len(shortened))}, limit=limit)
+
+    latest_user = next((turn for turn in recent if turn["agent_id"] is None), None)
+    priority_history = history[0] if not latest_user and history and history[0]["agent_id"] is None else None
+    if priority_history:
+        add("history", priority_history)
     if recent:
+        latest = latest_user or recent[0]
         base_tokens = count(serialized)
         latest_budget = base_tokens + (token_budget - base_tokens) * 2 // 3 if (memories or history) else token_budget
-        if count(recent[0]["text"]) <= 64:
+        if count(latest["text"]) <= 64:
             latest_budget = token_budget
-        if not add("messages", recent[0], limit=latest_budget) and "decision_tool" not in recent[0]:
+        if not add("messages", latest, limit=latest_budget) and "decision_tool" not in latest:
             # Keep a useful prefix of the newest turn when it alone exceeds the budget.
-            latest = {**recent[0], "truncated": True}
-            original = latest["text"]
-
-            def excerpt(prefix):
-                # The last clause often carries the actual request.
-                length = len(prefix)
-                half = length // 2
-                if half == 0:
-                    return original[-length:] if length else ""
-                return f"{original[:length - half]} … {original[-half:]}"
-
-            def count_with_latest(text):
-                candidate = {**packet, "messages": [{**latest, "text": excerpt(text)}]}
-                return count(canonical_json(candidate))
-
-            shortened = trim_to_token_budget(original, latest_budget, count_with_latest)
-            if shortened:
-                add("messages", {**latest, "text": excerpt(shortened)}, limit=latest_budget)
+            add_excerpt("messages", latest, "text", latest_budget)
     for memory in memories:
-        add("memories", memory)
+        if not add("memories", memory):
+            add_excerpt("memories", memory, "value", token_budget)
     for field in profile:
         add("profile", field)
     for turn in history:
-        add("history", turn)
-    for message in recent[1:]:
-        add("messages", message, prepend=True)
+        if turn not in packet["history"]:
+            add("history", turn)
+    for message in recent:
+        if message is not latest:
+            add("messages", message)
     return packet, serialized
