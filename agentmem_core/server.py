@@ -300,8 +300,11 @@ def create_app(
     vfs_db_url=None,
     vfs_engine=None,
     unified_engine=None,
+    conversation_tools=None,
 ):
+    from agentmem_core.adapters.conversations import build_conversation_router
     from agentmem_core.adapters.http import build_unified_router
+    from agentmem_core.conversations import ConversationMemory
     from agentmem_core.compat.v1_shim import UnifiedV1Shim, UnifiedVFSShim, attach_v1_deprecation_middleware
     from agentmem_core.core import UnifiedMemoryEngine
     from agentmem_core.env import getenv_compat
@@ -315,6 +318,12 @@ def create_app(
             app.state.unified.llm = _wrap_llm_for_lock(app.state.unified.llm, lock)
             app.state.unified_owned = True
         return app.state.unified
+
+    def _get_conversation_memory(app) -> ConversationMemory:
+        if app.state.conversation_memory is None:
+            unified = _get_unified(app)
+            app.state.conversation_memory = ConversationMemory(unified.store, tokenizer=unified.token_counter)
+        return app.state.conversation_memory
 
     def _get_v1_shim(app) -> UnifiedV1Shim | None:
         if app.state.unified is not None:
@@ -367,6 +376,7 @@ def create_app(
         app.state.vfs_owned = False
         app.state.v1_shim = None
         app.state.vfs_shim = None
+        app.state.conversation_memory = None
         try:
             yield
         finally:
@@ -381,9 +391,13 @@ def create_app(
 
     def authenticate(request: Request, authorization: str | None = Header(default=None)):
         try:
-            request.state.principal = authorizer.authenticate_header(authorization)
+            principal = authorizer.authenticate_header(authorization)
         except AuthenticationError as exc:
             raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+        route = getattr(request.scope.get("route"), "path", "")
+        if principal.workspace_only and not route.startswith("/v3/workspaces/"):
+            raise HTTPException(403, "credential is restricted to workspace routes")
+        request.state.principal = principal
 
     def _authorize(
         request: Request,
@@ -414,6 +428,9 @@ def create_app(
     app = FastAPI(title="Agent Memory Engine", lifespan=lifespan, dependencies=[Depends(authenticate)])
     attach_v1_deprecation_middleware(app)
     app.include_router(build_unified_router(lambda: _get_unified(app), lock, authorize=_authorize))
+    app.include_router(build_conversation_router(
+        _get_conversation_memory, lock, auth_required=authorizer.auth_required, handlers=conversation_tools,
+    ))
 
     @app.exception_handler(TenantAuthorizationError)
     async def forbidden_tenant(request, error):

@@ -344,6 +344,8 @@ class PostgresStore(RawFirstStore):
         try:
             self.pool.wait(timeout=8)
             with self.transaction():
+                # Serialize schema and extension initialization across server workers.
+                self.conn.execute("SELECT pg_advisory_xact_lock(?)", (326547012,))
                 self.pgvector = self._enable_extension("vector", Error)
                 self.vchord = self._enable_extension("vchord", Error) if self.pgvector else False
                 self.vectorscale = self._enable_extension("vectorscale", Error) if self.pgvector else False
