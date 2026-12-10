@@ -4,11 +4,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import re
 from secrets import token_hex
 import time
 
 from agentmem_core.conversation_decisions import DecisionTool, ScopedTool, ToolScope
 from agentmem_core.conversation_retrieval import canonical_json, lexical_score, pack_context, search_terms
+from agentmem_core.conversation_runtime import model_messages
+from agentmem_core.identifiers import compares_versions, extract_identifiers
 from agentmem_core.storage.postgres import PostgresStore
 from agentmem_core.textutil import resolve_token_counter, tokenize_for_fts
 
@@ -120,6 +123,12 @@ CREATE TABLE IF NOT EXISTS chat_context_exclusions (
     message_id TEXT NOT NULL,
     PRIMARY KEY (owner_id, conversation_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS chat_source_cuts (
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (owner_id, conversation_id, message_id)
+);
 CREATE INDEX IF NOT EXISTS idx_chat_memory_provenance
     ON chat_memories (owner_id, source_conversation_id, source_message_id);
 CREATE INDEX IF NOT EXISTS idx_chat_message_revision ON chat_messages (owner_id, revision);
@@ -148,17 +157,44 @@ class ConversationConflict(ValueError):
     pass
 
 
-_VISIBLE_MESSAGE = """NOT EXISTS (
+_NOT_EXCLUDED = """NOT EXISTS (
     SELECT 1 FROM chat_context_exclusions x
     WHERE x.owner_id=chat_messages.owner_id AND x.conversation_id=chat_messages.conversation_id
       AND x.message_id=chat_messages.message_id
 )"""
+_VISIBLE_MESSAGE = _NOT_EXCLUDED + """ AND NOT EXISTS (
+    SELECT 1 FROM chat_source_cuts x
+    WHERE x.owner_id=chat_messages.owner_id AND x.conversation_id=chat_messages.conversation_id
+      AND x.message_id=chat_messages.message_id
+)"""
+_CURRENT = re.compile(r"当前|目前|现在|最新|\b(?:current(?:ly)?|latest|now)\b", re.I)
 _DECISION_MARKER = """(
     SELECT d.tool_name FROM chat_decision_messages d
     WHERE d.owner_id=chat_messages.owner_id AND d.conversation_id=chat_messages.conversation_id
       AND d.message_id=chat_messages.message_id
 ) AS decision_tool"""
 _RECEIPT_TTL = 900
+
+
+def _anchors(text):
+    phrase = " ".join(text.casefold().strip(" 。.!！?？").split())
+    anchors = {item.ident_norm for item in extract_identifiers(text)}
+    if phrase:
+        anchors.add(phrase)
+    return anchors
+
+
+def _contains_anchor(text, anchors):
+    if not anchors:
+        return False
+    text = " ".join(text.casefold().split())
+    literals = {item.ident_norm for item in extract_identifiers(text)}
+    for anchor in anchors:
+        if anchor in literals:
+            return True
+        if re.search(r"(?<![a-z0-9_/-])" + re.escape(anchor) + r"(?![a-z0-9_/-])", text):
+            return True
+    return False
 
 
 def _context_message(row):
@@ -314,6 +350,7 @@ class ConversationMemory:
             for group_id in group_ids:
                 if self._conversation(owner_id, group_id)["kind"] != "group":
                     raise ValueError("profile group grant requires a group conversation")
+            previous = self._profile_field(owner_id, key)
             self.db.execute(
                 """INSERT INTO chat_profiles (owner_id, field_key, value, all_agents, agents_json, groups_json)
                    VALUES (?, ?, ?, ?, ?, ?)
@@ -321,7 +358,14 @@ class ConversationMemory:
                      all_agents=excluded.all_agents, agents_json=excluded.agents_json, groups_json=excluded.groups_json""",
                 (owner_id, key, value, int(all_agents), canonical_json(sorted(set(agent_ids))), canonical_json(sorted(set(group_ids)))),
             )
-            self._advance(owner_id, ("profile", key))
+            touched = self._withdraw_profile_echoes(owner_id, previous, {
+                "value": value, "all_agents": all_agents,
+                "agent_ids": sorted(set(agent_ids)), "group_ids": sorted(set(group_ids)),
+            })
+            self._advance(owner_id, ("profile", key), *touched)
+
+    def _profile_field(self, owner_id, key):
+        return next((row for row in self._profile_rows(owner_id) if row["key"] == key), None)
 
     def _profile_rows(self, owner_id):
         rows = self.db.execute(
@@ -343,12 +387,40 @@ class ConversationMemory:
 
     def delete_profile(self, owner_id, key):
         with self._workspace(owner_id):
+            previous = self._profile_field(owner_id, key)
             change = self.db.execute(
                 "DELETE FROM chat_profiles WHERE owner_id=? AND field_key=?", (owner_id, key),
             )
             if change.rowcount:
-                self._advance(owner_id, ("profile", key))
+                touched = self._withdraw_profile_echoes(owner_id, previous, None)
+                self._advance(owner_id, ("profile", key), *touched)
             return bool(change.rowcount)
+
+    def _withdraw_profile_echoes(self, owner_id, previous, current):
+        if previous is None:
+            return set()
+        if current is None or current["value"] != previous["value"]:
+            current = {"all_agents": False, "agent_ids": [], "group_ids": []}
+        if all(previous[key] == current[key] for key in ("all_agents", "agent_ids", "group_ids")):
+            return set()
+
+        def allowed(field, conversation, agent_id):
+            return (field["all_agents"] or agent_id in field["agent_ids"]) and (
+                conversation["kind"] == "private" or conversation["conversation_id"] in field["group_ids"]
+            )
+
+        roots = set()
+        anchors = _anchors(previous["value"])
+        rows = self.db.execute(
+            "SELECT conversation_id, kind FROM chat_conversations WHERE owner_id=?", (owner_id,),
+        ).fetchall()
+        for conversation in rows:
+            conv_id = conversation["conversation_id"]
+            if conversation["kind"] == "private" or conv_id in previous["group_ids"]:
+                for row in self._bot_copies(owner_id, conv_id, anchors):
+                    if allowed(previous, conversation, row["agent_id"]) and not allowed(current, conversation, row["agent_id"]):
+                        roots.add((conv_id, row["message_id"]))
+        return self._exclude_sources(owner_id, roots)
 
     def _context_policy(self, owner_id, conversation_id, conversation, agent_id):
         floor = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
@@ -440,13 +512,15 @@ class ConversationMemory:
             (owner_id, conversation_id, message_id),
         ).fetchone()
 
-    def append_message(self, owner_id, conversation_id, message_id, *, text, agent_id=None, context_token=None):
+    def append_message(self, owner_id, conversation_id, message_id, *, text, agent_id=None, context_token=None,
+                       source_refs=None):
         if not text.strip():
             raise ValueError("message text must contain visible content")
         with self._workspace(owner_id) as workspace:
             conversation = self._conversation(owner_id, conversation_id)
+            first_seq = 1
             if agent_id is not None:
-                self._audience_floor(owner_id, conversation_id, conversation, agent_id)
+                first_seq = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
                 scope = ToolScope(owner_id, conversation_id, agent_id)
                 tools = self._role(owner_id, agent_id)["tools"]
                 if (self._decision_policy(scope) is not None
@@ -454,12 +528,21 @@ class ConversationMemory:
                     raise PermissionError("this role publishes through the decision endpoint")
             previous = self._stored_message(owner_id, conversation_id, message_id)
             if previous is not None:
-                if previous["deleted"] or (previous["agent_id"], previous["body"]) != (agent_id, text):
+                if (previous["deleted"] or previous["seq"] < first_seq
+                        or self._excluded(owner_id, conversation_id, message_id)
+                        or (previous["agent_id"], previous["body"]) != (agent_id, text)):
                     raise ConversationConflict("message ID is already in use")
                 return {"message_id": message_id, "seq": previous["seq"], "replayed": True}
             sources = []
             if agent_id is not None:
                 _, sources = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+                if source_refs is not None:
+                    refs = {tuple(reference) for reference in source_refs}
+                    if not refs.issubset({tuple(source) for source in sources}):
+                        raise PermissionError("reply source was not visible in this context")
+                    sources = sorted(refs)
+            elif source_refs is not None:
+                raise ValueError("only role replies can cite context sources")
             return self._write_message(owner_id, conversation_id, conversation, message_id, text, agent_id,
                                        workspace["revision"], sources)
 
@@ -488,6 +571,16 @@ class ConversationMemory:
     def delete_message(self, owner_id, conversation_id, message_id):
         with self._workspace(owner_id) as workspace:
             conversation = self._conversation(owner_id, conversation_id)
+            original = self._stored_message(owner_id, conversation_id, message_id)
+            if original is None or original["deleted"]:
+                return False
+            anchors = _anchors(original["body"])
+            for row in self.db.execute(
+                """SELECT value FROM chat_memories WHERE owner_id=? AND source_conversation_id=?
+                   AND source_message_id=? AND deleted=0""", (owner_id, conversation_id, message_id),
+            ).fetchall():
+                anchors.update(_anchors(row["value"]))
+            copies = self._source_copies(owner_id, conversation_id, message_id, anchors)
             change = self.db.execute(
                 """UPDATE chat_messages SET body='', search_text='', deleted=1
                    WHERE owner_id=? AND conversation_id=? AND message_id=? AND deleted=0""",
@@ -499,11 +592,11 @@ class ConversationMemory:
                        WHERE owner_id=? AND source_conversation_id=? AND source_message_id=? AND deleted=0""",
                     (workspace["revision"] + 1, owner_id, conversation_id, message_id),
                 )
-                touched = self._exclude_sources(owner_id, conversation_id, message_id)
+                touched = self._exclude_sources(owner_id, {(conversation_id, message_id)} | copies)
                 self._advance(owner_id, *touched, self._memory_dependency(conversation_id, conversation))
             return bool(change.rowcount)
 
-    def _memory_source(self, owner_id, conversation_id, message_id):
+    def _memory_source(self, owner_id, conversation_id, message_id, *, confirmed=False):
         source = self.db.execute(
             """SELECT seq, revision, agent_id, body FROM chat_messages
                WHERE owner_id=? AND conversation_id=? AND message_id=? AND deleted=0""",
@@ -511,13 +604,15 @@ class ConversationMemory:
         ).fetchone()
         if source is None:
             raise ConversationNotFound("memory source must be a visible message in this conversation")
-        if self._excluded(owner_id, conversation_id, message_id):
+        if self._excluded(owner_id, conversation_id, message_id, confirmed=confirmed):
             raise ConversationConflict("memory source has been excluded from model context")
         return source
 
-    def _excluded(self, owner_id, conversation_id, message_id):
+    def _excluded(self, owner_id, conversation_id, message_id, *, confirmed=False):
+        visible = _NOT_EXCLUDED if confirmed else _VISIBLE_MESSAGE
         return self.db.execute(
-            "SELECT 1 FROM chat_context_exclusions WHERE owner_id=? AND conversation_id=? AND message_id=?",
+            f"""SELECT 1 FROM chat_messages WHERE owner_id=? AND conversation_id=? AND message_id=?
+                AND NOT ({visible})""",
             (owner_id, conversation_id, message_id),
         ).fetchone() is not None
 
@@ -593,7 +688,9 @@ class ConversationMemory:
         if fact is None:
             return None
         try:
-            source = self._memory_source(scope.owner_id, fact["source_conversation_id"], fact["source_message_id"])
+            source = self._memory_source(
+                scope.owner_id, fact["source_conversation_id"], fact["source_message_id"], confirmed=True,
+            )
         except (ConversationNotFound, ConversationConflict):
             return None
         value = self._source_subject(tool, source)
@@ -658,52 +755,117 @@ class ConversationMemory:
             )
             return {**published, "outcome": outcome}
 
-    def _exclude_sources(self, owner_id, conversation_id, message_id, *, memory_identity=()):
-        more_sources = ""
-        if memory_identity:
-            more_sources = """UNION SELECT conversation_id, message_id FROM chat_memory_sources
-                              WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?"""
-        affected = self.db.execute(
-            f"""WITH RECURSIVE
-                roots(conversation_id, message_id) AS (
-                    SELECT CAST(? AS TEXT), CAST(? AS TEXT) {more_sources}
-                ),
-                revoked(conversation_id, message_id) AS (
-                    SELECT conversation_id, message_id FROM roots
-                    UNION
-                    SELECT edge.conversation_id, edge.message_id
-                    FROM chat_reply_sources edge JOIN revoked r
-                      ON edge.source_conversation_id=r.conversation_id AND edge.source_message_id=r.message_id
-                    WHERE edge.owner_id=?
-                )
-                SELECT conversation_id, message_id FROM revoked""",
-            (conversation_id, message_id, *memory_identity, owner_id),
+    def _bot_copies(self, owner_id, conversation_id, anchors, *, after_revision=0):
+        if not anchors:
+            return []
+        rows = self.db.execute(
+            f"""SELECT message_id, agent_id, body FROM chat_messages WHERE owner_id=? AND conversation_id=?
+                AND revision>? AND agent_id IS NOT NULL AND deleted=0 AND {_VISIBLE_MESSAGE}""",
+            (owner_id, conversation_id, after_revision),
         ).fetchall()
-        self.db.executemany(
-            """INSERT INTO chat_context_exclusions (owner_id, conversation_id, message_id)
-               VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
-            [(owner_id, row["conversation_id"], row["message_id"]) for row in affected],
-        )
+        return [row for row in rows if _contains_anchor(row["body"], anchors)]
+
+    def _source_copies(self, owner_id, conversation_id, message_id, anchors):
+        conversation = self._conversation(owner_id, conversation_id)
+        source = self.db.execute(
+            "SELECT revision FROM chat_messages WHERE owner_id=? AND conversation_id=? AND message_id=?",
+            (owner_id, conversation_id, message_id),
+        ).fetchone()
+        if source is None:
+            return set()
+        rooms = [conversation_id]
+        if conversation["kind"] == "private":
+            rooms = [row["conversation_id"] for row in self.db.execute(
+                "SELECT conversation_id FROM chat_conversations WHERE owner_id=? AND kind='private' AND agent_id=?",
+                (owner_id, conversation["agent_id"]),
+            ).fetchall()]
+        return {(room, row["message_id"]) for room in rooms
+                for row in self._bot_copies(owner_id, room, anchors, after_revision=source["revision"])}
+
+    def _exclude_sources(self, owner_id, roots, *, raw_only=()):
+        if raw_only:
+            self.db.executemany(
+                """INSERT INTO chat_source_cuts (owner_id, conversation_id, message_id)
+                   VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
+                [(owner_id, *root) for root in sorted(raw_only)],
+            )
+        affected = set()
+        roots = sorted(roots)
+        for offset in range(0, len(roots), 200):
+            batch = roots[offset:offset + 200]
+            values = ", ".join("(CAST(? AS TEXT), CAST(? AS TEXT))" for _ in batch)
+            rows = self.db.execute(
+                f"""WITH RECURSIVE revoked(conversation_id, message_id) AS (
+                        VALUES {values}
+                        UNION
+                        SELECT edge.conversation_id, edge.message_id
+                        FROM chat_reply_sources edge JOIN revoked r
+                          ON edge.source_conversation_id=r.conversation_id AND edge.source_message_id=r.message_id
+                        WHERE edge.owner_id=?
+                    )
+                    SELECT conversation_id, message_id FROM revoked""",
+                (*(part for root in batch for part in root), owner_id),
+            ).fetchall()
+            affected.update((row["conversation_id"], row["message_id"]) for row in rows)
+        affected.difference_update(raw_only)
+        if affected:
+            self.db.executemany(
+                """INSERT INTO chat_context_exclusions (owner_id, conversation_id, message_id)
+                   VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
+                [(owner_id, *root) for root in sorted(affected)],
+            )
         dependencies = set()
-        for conv_id in {row["conversation_id"] for row in affected}:
+        for conv_id in {conv_id for conv_id, _ in affected.union(raw_only)}:
             dependencies.add(("conversation", conv_id))
             dependencies.add(self._memory_dependency(conv_id, self._conversation(owner_id, conv_id)))
         return dependencies
+
+    def _recorded_sources(self, identity):
+        return {(row["conversation_id"], row["message_id"]) for row in self.db.execute(
+            """SELECT conversation_id, message_id FROM chat_memory_sources
+               WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""", identity,
+        ).fetchall()}
 
     def delete_memory(self, owner_id, conversation_id, key):
         with self._workspace(owner_id) as workspace:
             conversation = self._conversation(owner_id, conversation_id)
             identity = (owner_id, conversation["kind"], conversation["agent_id"] or conversation_id, key)
             current = self.db.execute(
-                """SELECT source_conversation_id, source_message_id FROM chat_memories
+                """SELECT value, source_conversation_id, source_message_id FROM chat_memories
                    WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=? AND deleted=0""",
                 identity,
             ).fetchone()
             if current is None:
                 return False
-            touched = self._exclude_sources(
-                owner_id, current["source_conversation_id"], current["source_message_id"], memory_identity=identity,
-            )
+            current_source = (current["source_conversation_id"], current["source_message_id"])
+            sources = self._recorded_sources(identity) | {current_source}
+            revoked = set()
+            confirmed_anchors = _anchors(current["value"])
+            for source in sources:
+                siblings = self.db.execute(
+                    """SELECT memory_key, value FROM chat_memories WHERE owner_id=? AND kind=? AND scope_id=?
+                       AND memory_key<>? AND source_conversation_id=? AND source_message_id=? AND deleted=0""",
+                    (*identity, *source),
+                ).fetchall()
+                anchors = confirmed_anchors.copy()
+                if source != current_source:
+                    original = self._stored_message(owner_id, *source)
+                    if original is not None:
+                        retained = set().union(*(_anchors(sibling["value"]) for sibling in siblings))
+                        anchors.update({item.ident_norm for item in extract_identifiers(original["body"])} - retained)
+                for sibling in siblings:
+                    if _contains_anchor(sibling["value"], confirmed_anchors):
+                        self.db.execute(
+                            """UPDATE chat_memories SET value='', search_text='', deleted=1, revision=?
+                               WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""",
+                            (workspace["revision"] + 1, *identity[:3], sibling["memory_key"]),
+                        )
+                # A shared raw declaration can contain independent confirmed facts.
+                # Suppress that raw text while retaining siblings and their unrelated replies.
+                if not siblings:
+                    revoked.add(source)
+                revoked.update(self._source_copies(owner_id, *source, anchors))
+            touched = self._exclude_sources(owner_id, revoked, raw_only=sources)
             self.db.execute(
                 """UPDATE chat_memories SET value='', search_text='', deleted=1, revision=?
                    WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""",
@@ -712,21 +874,52 @@ class ConversationMemory:
             self._advance(owner_id, *touched, self._memory_dependency(conversation_id, conversation))
             return True
 
-    def _memories(self, owner_id, kind, scope_id, first_seq, query):
-        score, patterns = lexical_score(search_terms(query))
+    def _memories(self, owner_id, kind, scope_id, first_seq, query, previous_source):
+        terms = search_terms(query)
+        score, patterns = lexical_score(terms, column="match_text")
+        minimum_score = "WHERE score>0" if query else ""
+        pinned = ""
+        if previous_source is not None:
+            pinned = """ + CASE WHEN EXISTS (
+                SELECT 1 FROM chat_memory_sources s WHERE s.owner_id=v.owner_id AND s.kind=v.kind
+                  AND s.scope_id=v.scope_id AND s.memory_key=v.memory_key AND s.conversation_id=? AND s.message_id=?
+            ) THEN 2 ELSE 0 END"""
         # Restrict the candidate set by owner, scope, and provenance sequence in SQL.
         rows = self.db.execute(
-            f"""SELECT memory_key AS key, value, source_conversation_id, source_message_id, ({score}) AS score
-                FROM chat_memories WHERE owner_id=? AND kind=? AND scope_id=? AND source_seq>=? AND deleted=0
-                  AND NOT EXISTS (
-                      SELECT 1 FROM chat_context_exclusions x
-                      WHERE x.owner_id=chat_memories.owner_id AND x.conversation_id=source_conversation_id
-                        AND x.message_id=source_message_id
-                  )
-                ORDER BY score DESC, revision DESC, memory_key LIMIT 12""",
-            (*patterns, owner_id, kind, scope_id, first_seq),
+            f"""SELECT key, value, source_conversation_id, source_message_id FROM (
+                    SELECT memory_key AS key, value, source_conversation_id, source_message_id,
+                           revision, ({score}{pinned}) AS score FROM (
+                        SELECT m.*, m.search_text || COALESCE((
+                            SELECT search_text FROM chat_messages WHERE owner_id=m.owner_id
+                              AND conversation_id=m.source_conversation_id AND message_id=m.source_message_id
+                              AND deleted=0 AND {_VISIBLE_MESSAGE}
+                        ), '') AS match_text
+                        FROM chat_memories m WHERE owner_id=? AND kind=? AND scope_id=? AND source_seq>=?
+                          AND deleted=0 AND NOT EXISTS (
+                              SELECT 1 FROM chat_context_exclusions x
+                              WHERE x.owner_id=m.owner_id AND x.conversation_id=m.source_conversation_id
+                                AND x.message_id=m.source_message_id
+                          )
+                    ) AS v
+                ) AS scored_memories {minimum_score}
+                ORDER BY score DESC, revision DESC, key LIMIT 12""",
+            (*patterns, *(previous_source or ()), owner_id, kind, scope_id, first_seq),
         ).fetchall()
-        return [{key: row[key] for key in ("key", "value", "source_conversation_id", "source_message_id")} for row in rows]
+        return [dict(row) for row in rows]
+
+    def _superseded(self, owner_id, conversation_id, kind, scope_id, memories):
+        sources = set()
+        stale = set()
+        for item in memories:
+            current = (item["source_conversation_id"], item["source_message_id"])
+            previous = self._recorded_sources((owner_id, kind, scope_id, item["key"])) - {current}
+            for source in previous:
+                row = self._stored_message(owner_id, *source)
+                if row is not None and not row["deleted"]:
+                    sources.add(source)
+                    stale.update(reference.ident_norm for reference in extract_identifiers(row["body"]))
+        current_anchors = set().union(*(_anchors(item["value"]) for item in memories))
+        return {msg for room, msg in sources if room == conversation_id}, stale - current_anchors
 
     def _history(self, owner_id, conversation_id, first_seq, before_seq, query):
         terms = search_terms(query)
@@ -734,35 +927,67 @@ class ConversationMemory:
             return []
         score, patterns = lexical_score(terms)
         rows = self.db.execute(
-            f"""SELECT message_id, seq, agent_id, text, decision_tool FROM (
+            f"""WITH scored AS (
                     SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER}, ({score}) AS score
                     FROM chat_messages WHERE owner_id=? AND conversation_id=? AND seq>=? AND seq<? AND deleted=0
                       AND {_VISIBLE_MESSAGE}
-                ) AS visible_history WHERE score>0 ORDER BY score DESC, (agent_id IS NULL) DESC, seq DESC LIMIT 8""",
+                ), ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY (agent_id IS NULL), CASE WHEN agent_id IS NULL THEN message_id ELSE text END
+                        ORDER BY seq DESC
+                    ) AS occurrence
+                    FROM scored WHERE score>0
+                )
+                SELECT message_id, seq, agent_id, text, decision_tool FROM ranked WHERE occurrence=1
+                ORDER BY (agent_id IS NULL) DESC, score DESC, seq DESC LIMIT 8""",
             (*patterns, owner_id, conversation_id, first_seq, before_seq),
         ).fetchall()
         return [_context_message(row) for row in rows]
 
-    def context(self, owner_id, conversation_id, agent_id, *, query="", token_budget=2048, recent_limit=24):
+    def context(self, owner_id, conversation_id, agent_id, *, query="", token_budget=2048, recent_limit=24,
+                include_prompt=False, user_message_id=None):
         if token_budget < 1 or recent_limit < 0:
             raise ValueError("invalid context size")
+        query = query.strip()
         with self._workspace(owner_id) as workspace:
             conversation = self._conversation(owner_id, conversation_id)
             first_seq, role, profile, version = self._context_policy(
                 owner_id, conversation_id, conversation, agent_id,
             )
+            user_message = None
+            if not query or include_prompt or user_message_id is not None:
+                selected = "AND message_id=?" if user_message_id is not None else ""
+                user_message = self.db.execute(
+                    f"""SELECT message_id, body FROM chat_messages WHERE owner_id=? AND conversation_id=?
+                        AND seq>=? AND agent_id IS NULL AND deleted=0 AND {_VISIBLE_MESSAGE} {selected}
+                        ORDER BY seq DESC LIMIT 1""",
+                    (owner_id, conversation_id, first_seq, *([user_message_id] if selected else [])),
+                ).fetchone()
+                if user_message is None and (include_prompt or user_message_id is not None):
+                    raise ConversationNotFound("no matching visible user message in this conversation")
             recent = [_context_message(row) for row in self.db.execute(
                 f"""SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER} FROM chat_messages
                     WHERE owner_id=? AND conversation_id=? AND seq>=? AND deleted=0 AND {_VISIBLE_MESSAGE}
                     ORDER BY seq DESC LIMIT ?""",
                 (owner_id, conversation_id, first_seq, recent_limit),
             ).fetchall()]
-            query = query or (recent[0]["text"] if recent else "")
-            memories = self._memories(
-                owner_id, conversation["kind"], conversation["agent_id"] or conversation_id, first_seq, query,
-            )
+            previous_source = (conversation_id, user_message["message_id"]) if not query and user_message else None
+            query = query or (user_message["body"] if user_message else "")
+            kind = conversation["kind"]
+            scope_id = conversation["agent_id"] or conversation_id
+            memories = self._memories(owner_id, kind, scope_id, first_seq, query, previous_source)
             before_seq = recent[-1]["seq"] if recent else conversation["last_seq"] + 1
             history = self._history(owner_id, conversation_id, first_seq, before_seq, query)
+            if _CURRENT.search(query) and not compares_versions(query):
+                obsolete, anchors = self._superseded(owner_id, conversation_id, kind, scope_id, memories)
+
+                def current(turn):
+                    return turn["message_id"] not in obsolete and not (
+                        turn["agent_id"] is not None and _contains_anchor(turn["text"], anchors)
+                    )
+
+                recent = [turn for turn in recent if current(turn)]
+                history = [turn for turn in history if current(turn)]
 
             packet, serialized = pack_context(
                 role, profile, memories, history, recent, token_budget, count=self.count_tokens,
@@ -771,6 +996,8 @@ class ConversationMemory:
                 (conversation_id, item["message_id"]) for name in ("history", "messages") for item in packet[name]
             }
             sources.update((item["source_conversation_id"], item["source_message_id"]) for item in packet["memories"])
+            if include_prompt:
+                sources.add((conversation_id, user_message["message_id"]))
             decision_tool = self._decision_policy(ToolScope(owner_id, conversation_id, agent_id))
             token = sha256(canonical_json([workspace["context_nonce"], token_hex(32)]).encode()).hexdigest()
             now = int(time.time())
@@ -787,4 +1014,5 @@ class ConversationMemory:
             "token_count": self.count_tokens(serialized),
             "tokenizer": self.tokenizer_name,
             **({"decision_tool": decision_tool} if decision_tool else {}),
+            **({"model_messages": model_messages(packet, user_message["body"])} if include_prompt else {}),
         }

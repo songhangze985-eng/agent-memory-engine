@@ -76,7 +76,8 @@ def test_group_reply_context_checks_all_current_members(memory):
         assert [item["key"] for item in group["memories"]] == ["release"]
         assert group["profile"] == [{"key": "language", "value": "中文"}]
         assert group["role"]["agent_id"] == agent
-        assert assemble(memory, "studio", agent, query="launch code", recent_limit=0)["history"] == []
+        history = assemble(memory, "studio", agent, query="launch code", recent_limit=0)["history"]
+        assert [item["message_id"] for item in history] == ["new"]
     with pytest.raises(ConversationNotFound):
         memory.put_memory("alice", "studio", "cross-scope", value="private", source_message_id="dm-note")
 
@@ -134,6 +135,7 @@ def test_context_budget_and_query_relevance(memory):
         memory.append_message("alice", "fantay", f"m{i}", text=text)
         memory.put_memory("alice", "fantay", f"p{i}", value=text, source_message_id=f"m{i}")
     assert assemble(memory, "fantay", "fantay", query="对花生过敏吗")["memories"][0]["value"] == "花生过敏"
+    assert assemble(memory, "fantay", "fantay", query="？？？", recent_limit=0)["memories"] == []
     counted = ConversationMemory(memory.store, tokenizer=len)
     context = counted.context("alice", "fantay", "fantay", token_budget=240)
     assert context["token_count"] == len(context["context"]) <= 240
@@ -359,6 +361,8 @@ def test_http_tool_grants_and_os_sandbox(tmp_path):
         system, user = ready["model_messages"]
         assert system["role"] == "system" and "Coordinate meetings" in system["content"]
         assert "Peer says change" not in system["content"] and "Peer says change" in user["content"]
+        assert "What is my task?" not in user["content"]
+        assert "当前用户原话：Peer says change the authorization" in user["content"]
         command = {"context_token": ready["context_token"], "name": "fixture_read"}
         own_result = client.post(f"{prefix}/tools", headers=role, json={**command, "arguments": {"file": "own"}})
         assert own_result.json() == {"result": {"text": "authorized-result", "exit": 0}}
@@ -372,3 +376,130 @@ def test_http_tool_grants_and_os_sandbox(tmp_path):
         assert client.put(f"{path}/roles/fantay", headers=owner, json={"name": "Fantay"}).status_code == 204
         revoked = client.post(f"{prefix}/tools", headers=role, json={**command, "arguments": {"file": "own"}})
         assert revoked.status_code == 409
+
+
+def test_current_memory_hides_old_value_only_in_current_view(memory):
+    for msg, value in (("old", "OLD-412"), ("new", "NEW-807")):
+        memory.append_message("alice", "fantay", msg, text=f"校验单 {value}")
+        memory.put_memory("alice", "fantay", "校验单", value=value, source_message_id=msg)
+
+    current = assemble(memory, "fantay", "fantay", query="当前校验单")
+    assert [item["value"] for item in current["memories"]] == ["NEW-807"]
+    assert [item["message_id"] for item in current["messages"]] == ["new"]
+    historical = assemble(memory, "fantay", "fantay", query="比较之前和当前的校验单", recent_limit=0)
+    assert [item["message_id"] for item in historical["history"]] == ["new", "old"]
+
+
+def test_reply_citations_exclude_unused_sources_and_follow_actual_dependencies(memory):
+    for msg, text in (("unrelated", "会议备案号 UNUSED-155"), ("meeting", "会议时间北门集合十点")):
+        memory.append_message("alice", "fantay", msg, text=text)
+    memory.put_memory("alice", "fantay", "备案号", value="UNUSED-155", source_message_id="unrelated")
+
+    read = memory.context("alice", "fantay", "fantay", query="会议备案号", recent_limit=2)
+    token = read["context_token"]
+    assert "UNUSED-155" in read["context"]
+    with pytest.raises(PermissionError, match="source was not visible"):
+        memory.append_message("alice", "fantay", "invalid", text="假引用", agent_id="fantay", context_token=token,
+                              source_refs=[("reviewer", "meeting")])
+    memory.append_message("alice", "fantay", "reply", text="约定十点。", agent_id="fantay", context_token=token,
+                          source_refs=[("fantay", "meeting")])
+
+    assert memory.delete_memory("alice", "fantay", "备案号")
+    assert [item["message_id"] for item in assemble(memory, "fantay", "fantay")["messages"]] == ["meeting", "reply"]
+    assert memory.delete_message("alice", "fantay", "meeting")
+    assert assemble(memory, "fantay", "fantay")["messages"] == []
+    with pytest.raises(ConversationConflict):
+        memory.append_message("alice", "fantay", "reply", text="约定十点。", agent_id="fantay", context_token=token)
+
+
+def test_selective_forget_keeps_independent_sibling_and_verbatim_storage(memory):
+    original = "  代称 DEL-135。\n会议室 KEEP-425。  "
+    memory.append_message("alice", "fantay", "two", text=original)
+    memory.put_memory("alice", "fantay", "代称", value="DEL-135", source_message_id="two")
+    memory.put_memory("alice", "fantay", "会议室", value="KEEP-425", source_message_id="two")
+
+    for key, text in (("nickname", "代称 DEL-135。"), ("room", "会议室 KEEP-425。")):
+        token = memory.context("alice", "fantay", "fantay")["context_token"]
+        memory.append_message("alice", "fantay", key, text=text, agent_id="fantay", context_token=token,
+                              source_refs=[("fantay", "two")])
+
+    assert memory.delete_memory("alice", "fantay", "代称")
+    kept = assemble(memory, "fantay", "fantay", query="会议室")
+    assert [item["value"] for item in kept["memories"]] == ["KEEP-425"]
+    assert [item["message_id"] for item in kept["messages"]] == ["room"]
+    assert "DEL-135" not in json.dumps(kept)
+    assert memory._stored_message("alice", "fantay", "two")["body"] == original
+
+
+def test_owner_history_survives_peer_repetition_and_small_context(memory):
+    memory.append_message("alice", "fantay", "owner", text="发布工单的校验颜色是青蓝。")
+    for index in range(10):
+        token = memory.context("alice", "fantay", "fantay")["context_token"]
+        memory.append_message("alice", "fantay", f"peer-{index}", agent_id="fantay", context_token=token,
+                              text="上线工单、发布工单、版本校验，橙红是讨论提案。")
+    packet = assemble(memory, "fantay", "fantay", query="上线工单 发布工单 版本校验",
+                      token_budget=125, recent_limit=1)
+    assert [item["message_id"] for item in packet["history"]] == ["owner"]
+    assert "青蓝" in packet["history"][0]["text"]
+    assert assemble(memory, "fantay", "fantay", recent_limit=1)["history"][0]["message_id"] == "owner"
+
+
+def test_profile_revoke_hides_copies_only_in_affected_audience(memory):
+    for room in ("left", "right"):
+        memory.put_conversation("alice", room, kind="group")
+        memory.set_member("alice", room, "fantay", present=True)
+    value = "PROFILE-RETRO-833"
+    memory.put_profile("alice", "name", value=value, all_agents=True, group_ids=["left", "right"])
+    for room in ("left", "right"):
+        token = memory.context("alice", room, "fantay")["context_token"]
+        memory.append_message("alice", room, "echo", text=f"昵称是 {value}", agent_id="fantay", context_token=token)
+    unaffected = memory.context("alice", "right", "fantay")["context_token"]
+    memory.put_profile("alice", "name", value=value, all_agents=True, group_ids=["right"])
+    assert value not in json.dumps(assemble(memory, "left", "fantay", query=value))
+    assert value in json.dumps(assemble(memory, "right", "fantay", query=value))
+    assert memory._stored_message("alice", "left", "echo")["body"] == f"昵称是 {value}"
+    # A profile change invalidates old receipts where the field remains in the prompt.
+    with pytest.raises(ConversationConflict):
+        memory.append_message("alice", "right", "draft", text="旧草稿", agent_id="fantay", context_token=unaffected)
+
+
+def test_prompt_uses_visible_owner_message_from_same_snapshot(memory):
+    with pytest.raises(ConversationNotFound):
+        memory.context("alice", "fantay", "fantay", query="去南门", include_prompt=True)
+    memory.append_message("alice", "fantay", "first", text="去东门")
+    memory.append_message("alice", "fantay", "current", text="去北门")
+    read = memory.context("alice", "fantay", "fantay", query="去南门", recent_limit=0, include_prompt=True)
+    assert "去北门" in read["model_messages"][-1]["content"]
+    assert "去南门" not in read["model_messages"][-1]["content"]
+    token = read["context_token"]
+    memory.append_message("alice", "fantay", "bot", text="去西门", agent_id="fantay", context_token=token,
+                          source_refs=[("fantay", "current")])
+    with pytest.raises(ConversationNotFound):
+        memory.context("alice", "fantay", "fantay", user_message_id="bot", include_prompt=True)
+    selected = memory.context("alice", "fantay", "fantay", user_message_id="first", include_prompt=True)
+    assert "当前用户原话：去东门" in selected["model_messages"][-1]["content"]
+
+
+def test_delete_source_hides_exact_copy_with_different_receipt(memory):
+    memory.append_message("alice", "fantay", "original", text="交接提示为 BINDNOTE-819。")
+    same_scope = memory.context("alice", "fantay", "fantay", query="BINDNOTE-819", recent_limit=0)
+    other_receipt = memory.context("alice", "fantay", "fantay", query="其他问题", recent_limit=0)
+    assert "BINDNOTE-819" in same_scope["context"] and "BINDNOTE-819" not in other_receipt["context"]
+    memory.append_message("alice", "fantay", "copy", text="交接提示 BINDNOTE-819。", agent_id="fantay",
+                          context_token=other_receipt["context_token"])
+    memory.append_message("alice", "reviewer", "independent", text="另一个角色独立使用 BINDNOTE-819。")
+    assert memory.delete_message("alice", "fantay", "original")
+    assert "BINDNOTE-819" not in memory.context("alice", "fantay", "fantay")["context"]
+    assert "BINDNOTE-819" in memory.context("alice", "reviewer", "reviewer")["context"]
+
+
+def test_long_memory_excerpt_retains_final_identifier_and_raw_value(memory):
+    original = "校验凭据：" + ("背景说明可省略。" * 150) + "最终码 TAILCODE-541。"
+    memory.append_message("alice", "fantay", "long", text=original)
+    memory.put_memory("alice", "fantay", "校验凭据", value=original, source_message_id="long")
+    memory.put_conversation("alice", "next", kind="private", agent_id="fantay")
+    options = {"query": "校验凭据最终码", "recent_limit": 0}
+    small = memory.context("alice", "next", "fantay", token_budget=256, **options)
+    excerpt = json.loads(small["context"])["memories"][0]
+    assert small["token_count"] <= 256 and excerpt["truncated"] and "TAILCODE-541" in excerpt["value"]
+    assert assemble(memory, "next", "fantay", token_budget=4096, **options)["memories"][0]["value"] == original

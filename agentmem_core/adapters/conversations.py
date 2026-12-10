@@ -1,12 +1,10 @@
 """HTTP API for isolated workspaces and role-specific conversation context."""
 from contextlib import contextmanager
-import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from agentmem_core.conversation_runtime import model_messages
 from agentmem_core.conversations import ConversationConflict, ConversationNotFound
 
 
@@ -44,6 +42,7 @@ class Message(Body):
     text: Text
     agent_id: Identifier | None = None
     context_token: str | None = Field(default=None, max_length=64)
+    source_refs: list[tuple[Identifier, Identifier]] | None = Field(default=None, max_length=128)
 
 
 class Memory(Body):
@@ -56,6 +55,7 @@ class Context(Body):
     token_budget: int = Field(default=2048, ge=1, le=32768)
     recent_limit: int = Field(default=24, ge=0, le=100)
     include_prompt: bool = False
+    user_message_id: Identifier | None = None
 
 
 class ToolCall(Body):
@@ -153,12 +153,7 @@ def build_conversation_router(get_memory, lock, *, auth_required):
     @router.post("/conversations/{conversation_id}/roles/{agent_id}/context")
     def context(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier, body: Context):
         with access(request, owner_id, agent_id) as memory:
-            if body.include_prompt and not body.query.strip():
-                raise ValueError("model prompt requires the current user request")
-            result = memory.context(owner_id, conversation_id, agent_id, **body.model_dump(exclude={"include_prompt"}))
-            if body.include_prompt:
-                result["model_messages"] = model_messages(json.loads(result["context"]), body.query)
-            return result
+            return memory.context(owner_id, conversation_id, agent_id, **body.model_dump())
 
     @router.post("/conversations/{conversation_id}/roles/{agent_id}/tools")
     def dispatch(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier, body: ToolCall):
