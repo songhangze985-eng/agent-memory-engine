@@ -31,6 +31,7 @@ class AuthPrincipal:
     allowed_user_ids: frozenset[str] | None = None
     allowed_agent_ids: frozenset[str] | None = None
     is_admin: bool = False
+    workspace_only: bool = False
 
     def can_access(self, user_id: str, agent_id: str = "default") -> bool:
         if self.is_admin:
@@ -74,6 +75,7 @@ def _coerce_principal(token_label: str, raw: AuthPrincipal | dict[str, Any]) -> 
         allowed_user_ids=allowed_users,
         allowed_agent_ids=allowed_agents,
         is_admin=is_admin,
+        workspace_only=bool(raw.get("workspace_only", False)),
     )
 
 

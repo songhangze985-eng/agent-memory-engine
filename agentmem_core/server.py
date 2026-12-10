@@ -300,6 +300,7 @@ def create_app(
     vfs_db_url=None,
     vfs_engine=None,
     unified_engine=None,
+    conversation_tools=None,
 ):
     from agentmem_core.adapters.conversations import build_conversation_router
     from agentmem_core.adapters.http import build_unified_router
@@ -390,9 +391,13 @@ def create_app(
 
     def authenticate(request: Request, authorization: str | None = Header(default=None)):
         try:
-            request.state.principal = authorizer.authenticate_header(authorization)
+            principal = authorizer.authenticate_header(authorization)
         except AuthenticationError as exc:
             raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+        route = getattr(request.scope.get("route"), "path", "")
+        if principal.workspace_only and not route.startswith("/v3/workspaces/"):
+            raise HTTPException(403, "credential is restricted to workspace routes")
+        request.state.principal = principal
 
     def _authorize(
         request: Request,
@@ -423,7 +428,9 @@ def create_app(
     app = FastAPI(title="Agent Memory Engine", lifespan=lifespan, dependencies=[Depends(authenticate)])
     attach_v1_deprecation_middleware(app)
     app.include_router(build_unified_router(lambda: _get_unified(app), lock, authorize=_authorize))
-    app.include_router(build_conversation_router(_get_conversation_memory, lock, auth_required=authorizer.auth_required))
+    app.include_router(build_conversation_router(
+        _get_conversation_memory, lock, auth_required=authorizer.auth_required, handlers=conversation_tools,
+    ))
 
     @app.exception_handler(TenantAuthorizationError)
     async def forbidden_tenant(request, error):

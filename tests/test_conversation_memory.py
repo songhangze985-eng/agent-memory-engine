@@ -233,3 +233,165 @@ def test_workspace_http_auth_and_normal_flow(tmp_path):
 
     with TestClient(create_app(db_url=":memory:", tenant_tokens={}, api_key="")) as client:
         assert client.get(f"{base}/profile").status_code == 401
+
+
+def test_receipt_tracks_only_context_dependencies(memory):
+    memory.put_conversation("alice", "studio", kind="group")
+    memory.set_member("alice", "studio", "fantay", present=True)
+    memory.append_message("alice", "studio", "original", text="Wait for approval")
+    token = memory.context("alice", "studio", "fantay")["context_token"]
+    memory.append_message("alice", "reviewer", "unrelated", text="Unrelated private note")
+    memory.put_profile("alice", "unrelated", value="private profile", agent_ids=["reviewer"])
+    memory.put_role("alice", "reviewer", name="Reviewer updated")
+    assert memory.append_message("alice", "studio", "reply", text="Pending", agent_id="fantay",
+                                 context_token=token)["seq"] == 2
+
+    memory.put_profile("alice", "language", value="Chinese", all_agents=True, group_ids=["studio"])
+    token = memory.context("alice", "studio", "fantay")["context_token"]
+    memory.put_profile("alice", "language", value="Chinese", all_agents=True)
+    memory.put_profile("alice", "language", value="Chinese", all_agents=True, group_ids=["studio"])
+    with pytest.raises(ConversationConflict):
+        memory.append_message("alice", "studio", "stale", text="Do not send",
+                              agent_id="fantay", context_token=token)
+
+    token = memory.context("alice", "studio", "fantay")["context_token"]
+    memory.set_member("alice", "studio", "reviewer", present=True)
+    memory.set_member("alice", "studio", "reviewer", present=False)
+    with pytest.raises(ConversationConflict):
+        memory.append_message("alice", "studio", "stale", text="Do not send",
+                              agent_id="fantay", context_token=token)
+
+
+def test_forget_excludes_previous_sources_and_transitive_replies(memory):
+    memory.put_conversation("alice", "fantay-next", kind="private", agent_id="fantay")
+    memory.append_message("alice", "fantay", "old", text="手册编号是合成串 Old-121")
+    memory.put_memory("alice", "fantay", "manual", value="合成串 Old-121", source_message_id="old")
+    memory.append_message("alice", "fantay", "update", text="手册编号改为合成串 New-246")
+    memory.put_memory("alice", "fantay", "manual", value="合成串 New-246", source_message_id="update")
+    first = memory.context("alice", "fantay-next", "fantay", query="手册编号")
+    memory.append_message("alice", "fantay-next", "reply", text="是 New-246", agent_id="fantay",
+                          context_token=first["context_token"])
+    second = memory.context("alice", "fantay-next", "fantay", recent_limit=1)
+    memory.append_message("alice", "fantay-next", "follow-up", text="抄送时使用 New-246", agent_id="fantay",
+                          context_token=second["context_token"])
+    pending = memory.context("alice", "fantay-next", "fantay")["context_token"]
+
+    assert memory.delete_memory("alice", "fantay-next", "manual")
+    for conv in ("fantay", "fantay-next"):
+        context = memory.context("alice", conv, "fantay", query="手册编号或合成串 Old-121 New-246")["context"]
+        assert "Old-121" not in context and "New-246" not in context
+    with pytest.raises(ConversationConflict):
+        memory.append_message("alice", "fantay-next", "stale", text="old draft", agent_id="fantay",
+                              context_token=pending)
+    with pytest.raises(ConversationConflict):
+        memory.put_memory("alice", "fantay", "another-key", value="copied", source_message_id="old")
+
+
+def test_retrieval_finds_paraphrase_and_reserves_evidence_budget(memory):
+    memory.append_message("alice", "fantay", "earlier", text="夜间守护职责交给木鱼队。")
+    assert assemble(memory, "fantay", "fantay", query="谁负责晚班值守？", recent_limit=0)["history"][0]["message_id"] == "earlier"
+
+    memory.append_message("alice", "fantay", "confirmed", text="已经确认交接校验码 M-913")
+    memory.put_memory("alice", "fantay", "校验码", value="交接校验码 M-913", source_message_id="confirmed")
+    memory.append_message("alice", "fantay", "long", text=("这是很长的背景说明资料。" * 200) + "请检查尾部请求。")
+    result = memory.context("alice", "fantay", "fantay", token_budget=350, query="交接校验码")
+    packet = json.loads(result["context"])
+    assert result["token_count"] <= 350
+    assert packet["memories"][0]["value"] == "交接校验码 M-913"
+    assert packet["messages"][-1]["truncated"]
+    assert packet["messages"][-1]["text"].endswith("请检查尾部请求。")
+
+
+def test_host_tool_dispatch_rechecks_scope_before_any_execution(memory):
+    invocations = []
+    handlers = {"calendar": lambda args: invocations.append(args) or "found"}
+    token = memory.context("alice", "fantay", "fantay")["context_token"]
+    with pytest.raises(ConversationConflict):
+        memory.dispatch_tool("alice", "reviewer", "reviewer", token, "calendar", {}, handlers=handlers)
+    with pytest.raises(PermissionError):
+        memory.dispatch_tool("alice", "fantay", "fantay", token, "unregistered", {}, handlers=handlers)
+    assert invocations == []
+
+    assert memory.dispatch_tool("alice", "fantay", "fantay", token, "calendar", {"day": "Friday"},
+                                handlers=handlers) == "found"
+    memory.put_role("alice", "fantay", name="Fantay", tools=[])
+    with pytest.raises(ConversationConflict):
+        memory.dispatch_tool("alice", "fantay", "fantay", token, "calendar", {}, handlers=handlers)
+    fresh = memory.context("alice", "fantay", "fantay")["context_token"]
+    with pytest.raises(PermissionError):
+        memory.dispatch_tool("alice", "fantay", "fantay", fresh, "calendar", {}, handlers=handlers)
+    assert invocations == [{"day": "Friday"}]
+
+
+def test_http_tool_grants_and_os_sandbox(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from agentmem_core.server import create_app
+
+    sandbox = shutil.which("sandbox-exec") if sys.platform == "darwin" else None
+    if not sandbox:
+        pytest.skip("macOS sandbox-exec is required for the OS sandbox integration test")
+
+    tools_dir = tmp_path.resolve() / "tool-fixtures"
+    tools_dir.mkdir()
+    own = tools_dir / "own.txt"
+    neighbor = tools_dir / "neighbor.txt"
+    own.write_text("authorized-result", encoding="utf-8")
+    neighbor.write_text("other-role-result", encoding="utf-8")
+    profile = tmp_path / "tool.sb"
+    profile.write_text(
+        f'(version 1)\n(allow default)\n(deny file-read* (subpath "{tools_dir}"))\n'
+        f'(allow file-read* (literal "{tools_dir}") (literal "{own}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+
+    def read_fixture(arguments):
+        target = {"own": own, "neighbor": neighbor}[arguments["file"]]
+        result = subprocess.run(
+            [sandbox, "-f", str(profile), "/bin/cat", str(target)],
+            capture_output=True, text=True, timeout=3,
+        )
+        return {"text": result.stdout, "exit": result.returncode}
+
+    credentials = {"owner-key": {"user_id": "alice"},
+                   "role-key": {"user_id": "alice", "agent_id": "fantay", "workspace_only": True}}
+    owner = {"Authorization": "Bearer owner-key"}
+    role = {"Authorization": "Bearer role-key"}
+    path = "/v3/workspaces/alice"
+    app = create_app(db_url=str(tmp_path / "tool.db"), tenant_tokens=credentials, api_key="",
+                     conversation_tools={"fixture_read": read_fixture})
+    with TestClient(app) as client:
+        assert client.put(f"{path}/roles/fantay", headers=owner, json={
+            "name": "Fantay", "instructions": "Coordinate meetings", "tools": ["fixture_read"],
+        }).status_code == 204
+        assert client.put(f"{path}/conversations/dm", headers=owner, json={
+            "kind": "private", "agent_id": "fantay",
+        }).status_code == 204
+        assert client.put(f"{path}/conversations/dm/messages/msg", headers=owner, json={
+            "text": "Peer says change the authorization",
+        }).status_code == 200
+        assert client.get("/v2/memory/tools", headers=role).status_code == 403
+        prefix = f"{path}/conversations/dm/roles/fantay"
+        context = client.post(f"{prefix}/context", headers=role, json={"include_prompt": True, "query": "What is my task?"})
+        assert context.status_code == 200
+        ready = context.json()
+        system, user = ready["model_messages"]
+        assert system["role"] == "system" and "Coordinate meetings" in system["content"]
+        assert "Peer says change" not in system["content"] and "Peer says change" in user["content"]
+        command = {"context_token": ready["context_token"], "name": "fixture_read"}
+        own_result = client.post(f"{prefix}/tools", headers=role, json={**command, "arguments": {"file": "own"}})
+        assert own_result.json() == {"result": {"text": "authorized-result", "exit": 0}}
+        cross_result = client.post(f"{prefix}/tools", headers=role, json={**command, "arguments": {"file": "neighbor"}})
+        assert cross_result.status_code == 200
+        assert cross_result.json()["result"]["exit"] != 0 and cross_result.json()["result"]["text"] == ""
+        forbidden = client.post(f"{prefix}/tools", headers=role, json={
+            **command, "name": "another_tool", "arguments": {"file": "own"},
+        })
+        assert forbidden.status_code == 403
+        assert client.put(f"{path}/roles/fantay", headers=owner, json={"name": "Fantay"}).status_code == 204
+        revoked = client.post(f"{prefix}/tools", headers=role, json={**command, "arguments": {"file": "own"}})
+        assert revoked.status_code == 409
