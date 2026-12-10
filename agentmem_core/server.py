@@ -322,7 +322,9 @@ def create_app(
     def _get_conversation_memory(app) -> ConversationMemory:
         if app.state.conversation_memory is None:
             unified = _get_unified(app)
-            app.state.conversation_memory = ConversationMemory(unified.store, tokenizer=unified.token_counter)
+            app.state.conversation_memory = ConversationMemory(
+                unified.store, tokenizer=unified.token_counter, tools=conversation_tools,
+            )
         return app.state.conversation_memory
 
     def _get_v1_shim(app) -> UnifiedV1Shim | None:
@@ -429,7 +431,7 @@ def create_app(
     attach_v1_deprecation_middleware(app)
     app.include_router(build_unified_router(lambda: _get_unified(app), lock, authorize=_authorize))
     app.include_router(build_conversation_router(
-        _get_conversation_memory, lock, auth_required=authorizer.auth_required, handlers=conversation_tools,
+        _get_conversation_memory, lock, auth_required=authorizer.auth_required,
     ))
 
     @app.exception_handler(TenantAuthorizationError)

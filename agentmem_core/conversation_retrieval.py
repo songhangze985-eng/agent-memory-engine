@@ -13,6 +13,8 @@ _ALIASES = (
     ("发版", "上线", "发布", "rollout", "release"),
     ("撤回", "取消", "撤销", "revoke", "cancel"),
     ("复核", "复审", "二次审核", "second review", "double check"),
+    ("合同", "协议", "合同书", "agreement", "contract"),
+    ("盖章", "加印", "签章", "盖印", "stamp", "seal"),
 )
 
 
@@ -66,7 +68,7 @@ def pack_context(role, profile, memories, history, recent, token_budget, *, coun
         latest_budget = base_tokens + (token_budget - base_tokens) * 2 // 3 if (memories or history) else token_budget
         if count(recent[0]["text"]) <= 64:
             latest_budget = token_budget
-        if not add("messages", recent[0], limit=latest_budget):
+        if not add("messages", recent[0], limit=latest_budget) and "decision_tool" not in recent[0]:
             # Keep a useful prefix of the newest turn when it alone exceeds the budget.
             latest = {**recent[0], "truncated": True}
             original = latest["text"]

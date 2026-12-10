@@ -64,7 +64,20 @@ class ToolCall(Body):
     context_token: str = Field(min_length=64, max_length=64)
 
 
-def build_conversation_router(get_memory, lock, *, auth_required, handlers=None):
+class DecisionPolicy(Body):
+    tool_name: Identifier | None
+
+
+class DecisionRequest(Body):
+    context_token: str = Field(min_length=64, max_length=64)
+
+
+class DecisionEvidence(DecisionRequest):
+    source_message_id: Identifier
+    proposed_value: Identifier | None = None
+
+
+def build_conversation_router(get_memory, lock, *, auth_required):
     router = APIRouter(prefix="/v3/workspaces/{owner_id}", tags=["conversation memory"])
 
     @contextmanager
@@ -150,7 +163,25 @@ def build_conversation_router(get_memory, lock, *, auth_required, handlers=None)
     @router.post("/conversations/{conversation_id}/roles/{agent_id}/tools")
     def dispatch(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier, body: ToolCall):
         with access(request, owner_id, agent_id) as memory:
-            result = memory.dispatch_tool(owner_id, conversation_id, agent_id, **body.model_dump(), handlers=handlers or {})
+            result = memory.dispatch_tool(owner_id, conversation_id, agent_id, **body.model_dump())
             return {"result": result}
+
+    @router.put("/conversations/{conversation_id}/roles/{agent_id}/decision-policy", status_code=204)
+    def decision_policy(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier,
+                        body: DecisionPolicy):
+        with access(request, owner_id) as memory:
+            memory.set_decision_policy(owner_id, conversation_id, agent_id, body.tool_name)
+
+    @router.post("/conversations/{conversation_id}/roles/{agent_id}/decision-evidence")
+    def decision_evidence(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier,
+                          body: DecisionEvidence):
+        with access(request, owner_id, agent_id) as memory:
+            return memory.collect_decision_evidence(owner_id, conversation_id, agent_id, **body.model_dump())
+
+    @router.put("/conversations/{conversation_id}/roles/{agent_id}/decisions/{message_id}")
+    def decision(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier,
+                 message_id: Identifier, body: DecisionRequest):
+        with access(request, owner_id, agent_id) as memory:
+            return memory.publish_decision(owner_id, conversation_id, agent_id, message_id, body.context_token)
 
     return router
