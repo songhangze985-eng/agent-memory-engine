@@ -52,8 +52,12 @@ def test_core_packages_have_zero_contrib_dependencies():
     assert offenders == [], f"Forbidden contrib/non-core imports in core: {offenders}"
 
 
-def test_rename_plan_document_exists():
+def test_package_rename_contract_in_pyproject_and_shim():
+    import tomllib
+
     repo_root = Path(__file__).resolve().parents[1]
-    plan = (repo_root / "docs" / "RENAME_PLAN.md").read_text(encoding="utf-8")
-    assert "chronomem" in plan
-    assert "Zero Breaking Changes" in plan
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["name"] == "agentmem-core"
+    assert pyproject["project"]["scripts"]["agentmem-core"] == "agentmem_core.cli:main"
+    assert pyproject["project"]["scripts"]["memengine"] == "agentmem_core.cli:main"
+    assert (repo_root / "memengine" / "__init__.py").is_file()
