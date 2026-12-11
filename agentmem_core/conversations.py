@@ -944,9 +944,21 @@ class ConversationMemory:
         ).fetchall()
         return [_context_message(row) for row in rows]
 
+    def _visible_messages(self, owner_id, conversation_id, first_seq, limit):
+        if limit <= 0:
+            return []
+        rows = self.db.execute(
+            f"""SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER} FROM chat_messages
+                WHERE owner_id=? AND conversation_id=? AND seq>=? AND deleted=0 AND {_VISIBLE_MESSAGE}
+                ORDER BY seq DESC LIMIT ?""",
+            (owner_id, conversation_id, first_seq, limit),
+        ).fetchall()
+        return [_context_message(row) for row in rows]
+
     def context(self, owner_id, conversation_id, agent_id, *, query="", token_budget=2048, recent_limit=24,
                 include_prompt=False, user_message_id=None):
-        if token_budget < 1 or recent_limit < 0:
+        if (isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget < 1
+                or isinstance(recent_limit, bool) or not isinstance(recent_limit, int) or recent_limit < 0):
             raise ValueError("invalid context size")
         query = query.strip()
         with self._workspace(owner_id) as workspace:
@@ -965,12 +977,7 @@ class ConversationMemory:
                 ).fetchone()
                 if user_message is None and (include_prompt or user_message_id is not None):
                     raise ConversationNotFound("no matching visible user message in this conversation")
-            recent = [_context_message(row) for row in self.db.execute(
-                f"""SELECT message_id, seq, agent_id, body AS text, {_DECISION_MARKER} FROM chat_messages
-                    WHERE owner_id=? AND conversation_id=? AND seq>=? AND deleted=0 AND {_VISIBLE_MESSAGE}
-                    ORDER BY seq DESC LIMIT ?""",
-                (owner_id, conversation_id, first_seq, recent_limit),
-            ).fetchall()]
+            recent = self._visible_messages(owner_id, conversation_id, first_seq, recent_limit)
             previous_source = (conversation_id, user_message["message_id"]) if not query and user_message else None
             query = query or (user_message["body"] if user_message else "")
             kind = conversation["kind"]

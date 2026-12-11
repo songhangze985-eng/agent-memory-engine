@@ -15,11 +15,11 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: pip install -e ".[dev,server]" httpx
-      - name: Tier 1 — Executable Repository Invariant Linter (E1-E9)
+      - name: Tier 1 — Executable Repository Invariant Linter (E1-E12)
         run: python3 scripts/lint_repo_invariants.py --check-docs
       - name: Tier 1 — Unit, Dual-Profile Contract, C1/C2/C3, Host & Hybrid Tests
         run: python3 -m pytest -q
-      - name: Tier 1 — Deterministic Pass/Fail Regression Gates (exact, version, chrono, stress)
+      - name: Tier 1 — Deterministic Pass/Fail Regression Gates (exact, version, chrono, stress, abstention)
         run: python3 -m eval.gates.run_gates --skip-long-horizon
       - name: Tier 1 — Step C Coding Reuse & Staleness Gate (G2)
         run: python3 -m eval.coding.run_coding_eval --out /tmp/coding_gate.json --md-out /tmp/coding_gate.md

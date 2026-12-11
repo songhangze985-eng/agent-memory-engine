@@ -10,6 +10,9 @@ Checks:
   E6  Package rename & provenance protocol contracts (`pyproject.toml`, `memengine` shim, `eval/protocol.yaml`)
   E7  Workspace `/v3/workspaces/*` Pydantic `extra="forbid"`, `DecisionTool`, and prompt task-first ordering
   E9  Runtime prompt hygiene (`prompts/system2_reasoner.txt` slots, read-only rule, zero dead v1 jargon)
+  E10 No duplicate function/method definitions in the same module or class scope
+  E11 No raw SQL on `runtime_state` outside `agentmem_core/storage/` and no external access to `WriteCostLimiter._NS`
+  E12 `MCPServer._inject_defaults` dynamically propagates `profile`/`repo_id`/`project_id`/`repo_root` for every `ToolSpec`
   E8  (--check-docs) Markdown doc hygiene: zero broken local links, zero deleted-v1 refs, zero weighted composite scores
 """
 from __future__ import annotations
@@ -260,6 +263,100 @@ def _check_e9_runtime_prompt_hygiene(root: Path) -> list[str]:
     return violations
 
 
+def _is_overload_or_property_accessor(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id == "overload":
+            return True
+        if isinstance(dec, ast.Attribute) and dec.attr in {"overload", "setter", "deleter", "getter"}:
+            return True
+    return False
+
+
+def _check_e10_no_duplicate_definitions(root: Path) -> list[str]:
+    violations: list[str] = []
+
+    def _scan_body(body: list[ast.stmt], rel: str, scope_label: str) -> None:
+        seen: dict[str, int] = {}
+        for stmt in body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _is_overload_or_property_accessor(stmt):
+                    continue
+                if stmt.name in seen:
+                    violations.append(
+                        f"E10 {rel}:{stmt.lineno}: duplicate definition {scope_label}{stmt.name} "
+                        f"(first defined at line {seen[stmt.name]})"
+                    )
+                else:
+                    seen[stmt.name] = stmt.lineno
+            elif isinstance(stmt, ast.ClassDef):
+                _scan_body(stmt.body, rel, f"{scope_label}{stmt.name}.")
+
+    for py_file in sorted((root / "agentmem_core").rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        rel = py_file.relative_to(root).as_posix()
+        _scan_body(tree.body, rel, "")
+    return violations
+
+
+def _check_e11_runtime_state_encapsulation(root: Path) -> list[str]:
+    violations: list[str] = []
+    raw_sql_re = re.compile(r"\b(?:FROM|INTO|UPDATE|TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+runtime_state\b", re.I)
+    for py_file in sorted((root / "agentmem_core").rglob("*.py")):
+        rel = py_file.relative_to(root).as_posix()
+        text = py_file.read_text(encoding="utf-8")
+        if not rel.startswith("agentmem_core/storage/"):
+            for lno, line in enumerate(text.splitlines(), start=1):
+                if raw_sql_re.search(line):
+                    violations.append(
+                        f"E11 {rel}:{lno}: raw SQL on runtime_state outside storage/; "
+                        "use store.get_runtime_state/set_runtime_state/list_runtime_state"
+                    )
+        if rel != "agentmem_core/core/signals.py":
+            tree = ast.parse(text, filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "_NS":
+                    violations.append(
+                        f"E11 {rel}:{node.lineno}: external access to private ._NS; "
+                        "use WriteCostLimiter.inspect_usage()"
+                    )
+    return violations
+
+
+def _check_e12_mcp_default_injection(root: Path) -> list[str]:
+    from agentmem_core.adapters.mcp_server import MCPServer
+    from agentmem_core.adapters.registry import TOOL_SPECS_BY_NAME
+    from agentmem_core.core.engine import UnifiedMemoryEngine
+
+    violations: list[str] = []
+    engine = UnifiedMemoryEngine(":memory:")
+    try:
+        srv = MCPServer(
+            engine,
+            profile="coding",
+            repo_id="lint-repo",
+            project_id="lint-proj",
+            repo_root="/tmp/lint-root",
+        )
+        for name, spec in sorted(TOOL_SPECS_BY_NAME.items()):
+            injected = srv._inject_defaults(name, {})
+            params = spec.parameters
+            if "repo_id" in params and injected.get("repo_id") != "lint-repo":
+                violations.append(f"E12 MCPServer._inject_defaults missed repo_id for tool {name!r}")
+            if "project_id" in params and injected.get("project_id") != "lint-proj":
+                violations.append(f"E12 MCPServer._inject_defaults missed project_id for tool {name!r}")
+            if "repo_root" in params and injected.get("repo_root") != "/tmp/lint-root":
+                violations.append(f"E12 MCPServer._inject_defaults missed repo_root for tool {name!r}")
+            if (
+                "profile" in params
+                and params["profile"].get("default") is not None
+                and injected.get("profile") != "coding"
+            ):
+                violations.append(f"E12 MCPServer._inject_defaults missed profile for tool {name!r}")
+    finally:
+        engine.close()
+    return violations
+
+
 def _check_e8_doc_hygiene(root: Path) -> list[str]:
     violations: list[str] = []
     skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", ".cache"}
@@ -273,6 +370,7 @@ def _check_e8_doc_hygiene(root: Path) -> list[str]:
         "core_profiles",
         "working_tasks",
         "fact_anchors",
+        "加权综合分",
     )
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     for md_file in sorted(root.rglob("*.md")):
@@ -308,6 +406,9 @@ def run_linter(root: Path = REPO_ROOT, *, check_docs: bool = False) -> list[str]
         _check_e6_package_and_protocol,
         _check_e7_workspace_api_contracts,
         _check_e9_runtime_prompt_hygiene,
+        _check_e10_no_duplicate_definitions,
+        _check_e11_runtime_state_encapsulation,
+        _check_e12_mcp_default_injection,
     ]
     if check_docs:
         checks.append(_check_e8_doc_hygiene)
@@ -328,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL: {item}", file=sys.stderr)
         print(f"\nRepo invariant linter failed with {len(violations)} violation(s).", file=sys.stderr)
         return 1
-    scope_label = "E1-E9 (including doc hygiene)" if args.check_docs else "E1-E7, E9 (code/schema/profile/prompt)"
+    scope_label = "E1-E12 (including doc hygiene)" if args.check_docs else "E1-E7, E9-E12 (code/schema/profile/prompt)"
     print(f"OK: all repository invariants passed ({scope_label}).")
     return 0
 

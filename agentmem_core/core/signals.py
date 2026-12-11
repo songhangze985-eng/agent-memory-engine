@@ -225,6 +225,39 @@ class WriteCostLimiter:
             seen.clear()
         return list(bucket), list(seen)
 
+    def inspect_usage(
+        self,
+        *,
+        user_id: str,
+        agent_id: str,
+        scope_key: str,
+        now: float,
+        max_writes: int | None = None,
+        window_seconds: float | None = None,
+    ) -> dict[str, int]:
+        """Read-only inspection of current sliding-window usage without mutating state."""
+        limit = max(1, int(max_writes if max_writes is not None else self.max_writes_per_window))
+        win = max(1.0, float(window_seconds if window_seconds is not None else self.window_seconds))
+        cutoff = now - win
+        if self._has_persistent_store():
+            data = self._store.get_runtime_state(
+                self._NS,
+                "window",
+                user_id=user_id,
+                agent_id=agent_id,
+                scope_key=scope_key,
+                now=now,
+            ) or {}
+            used = sum(
+                1
+                for item in (data.get("entries") or ())
+                if isinstance(item, dict) and float(item.get("ts", 0.0)) >= cutoff
+            )
+        else:
+            bucket = self._buckets.get((user_id, agent_id, scope_key), ())
+            used = sum(1 for ts in bucket if float(ts) >= cutoff)
+        return {"used": int(used), "limit": int(limit), "window_seconds": int(win)}
+
     def allow(
         self,
         *,
