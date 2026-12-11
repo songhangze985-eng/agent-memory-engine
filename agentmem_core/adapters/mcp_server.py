@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-from agentmem_core.adapters.registry import UnifiedToolRegistry
+from agentmem_core.adapters.registry import TOOL_SPECS_BY_NAME, UnifiedToolRegistry
 from agentmem_core.core.engine import UnifiedMemoryEngine
 from agentmem_core.vfs.models import OptimisticLockError
 
@@ -43,17 +43,16 @@ class MCPServer:
 
     def _inject_defaults(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments or {})
-        if tool_name in {"memory_ambient_context", "memory_build_context", "memory_ingest_event"}:
-            args.setdefault("profile", self.profile)
-            if self.repo_id and "repo_id" not in args:
-                args["repo_id"] = self.repo_id
-            if self.project_id and "project_id" not in args:
-                args["project_id"] = self.project_id
-        if tool_name in {"memory_configure_sharing"} and self.repo_id and "repo_id" not in args:
+        spec = TOOL_SPECS_BY_NAME.get(tool_name)
+        params = spec.parameters if spec is not None else {}
+        if "profile" in params and "profile" not in args and params["profile"].get("default") is not None:
+            args["profile"] = self.profile
+        if "repo_id" in params and self.repo_id and "repo_id" not in args:
             args["repo_id"] = self.repo_id
-        if tool_name in {"memory_ingest_event", "memory_verify_anchors", "memory_write_rule"}:
-            if self.repo_root and "repo_root" not in args:
-                args["repo_root"] = self.repo_root
+        if "project_id" in params and self.project_id and "project_id" not in args:
+            args["project_id"] = self.project_id
+        if "repo_root" in params and self.repo_root and "repo_root" not in args:
+            args["repo_root"] = self.repo_root
         if tool_name == "memory_write_rule" and self.repo_id and "scope_key" not in args:
             args["scope_key"] = f"repo:{self.repo_id}"
         return args
