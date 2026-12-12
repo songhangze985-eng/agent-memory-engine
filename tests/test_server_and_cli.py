@@ -57,3 +57,42 @@ def test_fastapi_and_urllib_client(monkeypatch):
         response = server.post("/v1/tools/dispatch", headers=headers,
                                json={"name": "memory_search", "arguments": {"query": "v3.11"}, **scope})
         assert response.status_code == 200 and response.json()
+
+
+def test_http_tools_use_registered_profiles_and_refuse_machine_paths(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from agentmem_core.core.profiles import load_profile
+    from agentmem_core.server import create_app
+
+    monkeypatch.chdir(tmp_path)
+    local_profile = tmp_path / "conversational"
+    local_profile.write_text("name: local-only\n", encoding="utf-8")
+    named_file = tmp_path / "local.json"
+    named_file.write_text('{"name": "also-local"}', encoding="utf-8")
+    assert load_profile(named_file).name == "also-local"
+    assert load_profile("conversational").name == "local-only"
+
+    original_read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path.resolve() in {named_file, local_profile}:
+            pytest.fail("HTTP profile resolution opened a caller-selected file")
+        return original_read(path, *args, **kwargs)
+
+    app = create_app(db_url=":memory:", api_key="fixture-key")
+    headers = {"Authorization": "Bearer fixture-key"}
+    with TestClient(app) as client:
+        monkeypatch.setattr(Path, "read_text", read_text)
+        for path in ("/v2/memory/context", "/v2/memory/tools/memory_build_context"):
+            resp = client.post(path, json={"query": "meeting", "profile": "conversational"}, headers=headers)
+            assert resp.status_code == 200 and resp.json()["profile"] == "conversational"
+            for profile in (str(named_file), 5, "unregistered"):
+                resp = client.post(path, json={"query": "meeting", "profile": profile}, headers=headers)
+                assert resp.status_code == 422
+
+        for path in ("/v2/memory/verify-anchors", "/v2/memory/tools/memory_verify_anchors"):
+            resp = client.post(path, json={"repo_root": str(tmp_path)}, headers=headers)
+            assert resp.status_code == 422

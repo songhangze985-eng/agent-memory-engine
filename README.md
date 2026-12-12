@@ -20,3 +20,8 @@ python3 -m eval.gates.run_gates --skip-long-horizon
 - **Workspace API**: `/v3/workspaces/{owner_id}` (`agentmem_core/adapters/conversations.py`, requires `AGENTMEM_CORE_TENANT_TOKENS`).
 - **Migration & Deprecation**: `agentmem-core migrate-v1 <legacy.db> <unified.db>`; legacy `memengine` imports and `/v1/*` + `/v2/vfs/*` shims forward to `UnifiedMemoryEngine` (`Sunset: 2027-06-01`).
 - **Evaluation Protocol**: Frozen in [eval/protocol.yaml](eval/protocol.yaml) (offline `MockLLMClient` CI runs are regression-only and must never be compared against live-LLM published leaderboards).
+
+## Workspace citations and HTTP tools
+
+- Context receipts can return `evidence_refs` entries of the form `[kind, scope_kind, scope_id, key, revision]` for the memory and profile versions in the packet. Workspace owners can submit the entries actually used when publishing a reply. Role credentials record all of the packet's typed evidence. `source_refs` continues to cite raw messages.
+- Send file-backed profiles and live repository roots through trusted local CLI or MCP integrations. HTTP accepts registered profile names. Workspace tool handlers should be read-only. The service discards results after timeout and rechecks authorization before returning or publishing them.

@@ -419,9 +419,12 @@ def test_selective_forget_keeps_independent_sibling_and_verbatim_storage(memory)
     memory.put_memory("alice", "fantay", "会议室", value="KEEP-425", source_message_id="two")
 
     for key, text in (("nickname", "代称 DEL-135。"), ("room", "会议室 KEEP-425。")):
-        token = memory.context("alice", "fantay", "fantay")["context_token"]
-        memory.append_message("alice", "fantay", key, text=text, agent_id="fantay", context_token=token,
-                              source_refs=[("fantay", "two")])
+        receipt = memory.context("alice", "fantay", "fantay")
+        field = "代称" if key == "nickname" else "会议室"
+        evidence = [ref for ref in receipt["evidence_refs"] if ref[3] == field]
+        memory.append_message("alice", "fantay", key, text=text, agent_id="fantay",
+                              context_token=receipt["context_token"], source_refs=[("fantay", "two")],
+                              evidence_refs=evidence)
 
     assert memory.delete_memory("alice", "fantay", "代称")
     kept = assemble(memory, "fantay", "fantay", query="会议室")
@@ -481,6 +484,7 @@ def test_prompt_uses_visible_owner_message_from_same_snapshot(memory):
 
 
 def test_delete_source_hides_exact_copy_with_different_receipt(memory):
+    memory.put_profile("alice", "language", value="中文", all_agents=True)
     memory.append_message("alice", "fantay", "original", text="交接提示为 BINDNOTE-819。")
     same_scope = memory.context("alice", "fantay", "fantay", query="BINDNOTE-819", recent_limit=0)
     other_receipt = memory.context("alice", "fantay", "fantay", query="其他问题", recent_limit=0)
@@ -528,3 +532,139 @@ def test_prompt_places_current_task_before_quoted_conversation(memory):
     current, proposal = reversed(evidence["recent_messages"])
     assert current["agent_id"] is None
     assert proposal["agent_id"] == "fantay" and proposal["text"] == bot_text
+
+
+def test_revocation_follows_the_cited_fact_without_losing_its_sibling(memory):
+    scope = ("alice", "fantay", "fantay")
+    raw = "地址在西塔。值班员在东馆。"
+    memory.append_message(*scope[:2], "shared", text=raw)
+    memory.put_memory(*scope[:2], "meeting", value="西塔", source_message_id="shared")
+    memory.put_memory(*scope[:2], "shift", value="东馆", source_message_id="shared")
+    packets = {}
+    for key, body in (("meeting", "地点按我们先前商定的安排。"), ("shift", "人手已经安排好了。")):
+        receipt = memory.context(*scope)
+        packets[key] = next(ref for ref in receipt["evidence_refs"] if ref[3] == key)
+        memory.append_message(*scope[:2], key, text=body, agent_id=scope[2], context_token=receipt["context_token"],
+                              source_refs=[], evidence_refs=[packets[key]])
+
+    receipt = memory.context(*scope)
+    with pytest.raises(PermissionError, match="not visible"):
+        memory.append_message(*scope[:2], "invalid", text="检查引用", agent_id=scope[2],
+                              context_token=receipt["context_token"], source_refs=[],
+                              evidence_refs=[(*packets["meeting"][:-1], packets["meeting"][-1] + 1)])
+    memory.append_message(*scope[:2], "derivative", text="后续按旧会址处理。", agent_id=scope[2],
+                          context_token=receipt["context_token"], source_refs=[("fantay", "meeting")],
+                          evidence_refs=[])
+
+    assert memory.delete_memory(*scope[:2], "meeting")
+    visible = assemble(memory, scope[1], scope[2], query="shift")
+    assert [turn["message_id"] for turn in visible["messages"]] == ["shift"]
+    assert [fact["value"] for fact in visible["memories"]] == ["东馆"]
+    assert memory._stored_message(*scope[:2], "shared")["body"] == raw
+    assert memory.delete_message(*scope[:2], "shared")
+    assert not assemble(memory, scope[1], scope[2])["messages"]
+
+
+def test_profile_revocation_hides_paraphrase_only_in_revoked_scope(memory):
+    for room in ("left", "right"):
+        memory.put_conversation("alice", room, kind="group")
+        memory.set_member("alice", room, "fantay", present=True)
+    memory.put_profile("alice", "name", value="北港", all_agents=True, group_ids=["left", "right"])
+    for room in ("left", "right"):
+        token = memory.context("alice", room, "fantay")["context_token"]
+        memory.append_message("alice", room, "echo", text="我记得你平时用海边那个称呼。", agent_id="fantay",
+                              context_token=token, source_refs=[])
+    memory.put_profile("alice", "name", value="北港", all_agents=True, group_ids=["right"])
+    assert not assemble(memory, "left", "fantay")["messages"]
+    assert [msg["message_id"] for msg in assemble(memory, "right", "fantay")["messages"]] == ["echo"]
+
+
+def test_rule_ids_are_unique_across_connections_and_conflicts_preserve_ownership(workspace_store):
+    first = workspace_store()
+    try:
+        with first.transaction():
+            existing = first.insert_rule(plain="Owner's original rule", user_id="alice", agent_id="fantay")
+        with pytest.raises(ValueError, match="another owner"):
+            first.insert_rule(rule_id=existing["id"], plain="Independent rule", user_id="bob", agent_id="fantay")
+        saved = first.get_line(existing["id"], scope=("alice", "fantay", None))
+        assert saved["plain"] == "Owner's original rule"
+    finally:
+        first.close()
+
+    def insert(index):
+        store = workspace_store()
+        try:
+            with store.transaction():
+                return store.insert_rule(plain=f"Independent rule {index}", user_id=f"owner-{index}")["id"]
+        finally:
+            store.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(insert, range(8)))
+    assert len(set(ids + [existing["id"]])) == 9
+
+
+def test_slow_http_tool_releases_other_workspaces_and_rechecks_grants(tmp_path):
+    from threading import Event
+
+    from fastapi.testclient import TestClient
+
+    from agentmem_core.conversation_decisions import ScopedTool
+    from agentmem_core.server import create_app
+
+    entered, release = Event(), Event()
+
+    def inspect(_scope, _arguments):
+        entered.set()
+        assert release.wait(5)
+        return {"result": "audit"}
+
+    app = create_app(db_url=str(tmp_path / "tools.db"), api_key="fixture-key",
+                     conversation_tools={"inspect": ScopedTool(inspect)})
+    headers = {"Authorization": "Bearer fixture-key"}
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        urls = {}
+        for owner in ("alice", "bob"):
+            base = f"/v3/workspaces/{owner}"
+            assert client.put(f"{base}/roles/bot", json={"name": "Bot", "tools": ["inspect"]}, headers=headers).status_code == 204
+            assert client.put(f"{base}/conversations/room", json={"kind": "private", "agent_id": "bot"},
+                              headers=headers).status_code == 204
+            urls[owner] = f"{base}/conversations/room/roles/bot"
+        token = client.post(urls["alice"] + "/context", json={}, headers=headers).json()["context_token"]
+        call = pool.submit(client.post, urls["alice"] + "/tools", headers=headers,
+                           json={"name": "inspect", "arguments": {}, "context_token": token})
+        try:
+            assert entered.wait(3)
+            other = pool.submit(client.post, urls["bob"] + "/context", json={}, headers=headers)
+            assert other.result(timeout=3).status_code == 200
+            assert client.put("/v3/workspaces/alice/roles/bot", json={"name": "Bot"}, headers=headers).status_code == 204
+        finally:
+            release.set()
+        assert call.result(timeout=3).status_code == 409
+
+
+def test_role_credentials_cannot_omit_received_profile_evidence(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from agentmem_core.server import create_app
+
+    creds = {"owner-key": {"user_id": "alice"}, "role-key": {"user_id": "alice", "agent_id": "bot", "workspace_only": True}}
+    headers = {name: {"Authorization": f"Bearer {name}-key"} for name in ("owner", "role")}
+    base = "/v3/workspaces/alice"
+    room = f"{base}/conversations/room"
+    context = f"{room}/roles/bot/context"
+    with TestClient(create_app(db_url=str(tmp_path / "workspace.db"), tenant_tokens=creds, api_key="")) as client:
+        assert client.put(f"{base}/roles/bot", json={"name": "Bot"}, headers=headers["owner"]).status_code == 204
+        assert client.put(room, json={"kind": "private", "agent_id": "bot"}, headers=headers["owner"]).status_code == 204
+        assert client.put(f"{base}/profile/alias", json={"value": "北港", "all_agents": True},
+                          headers=headers["owner"]).status_code == 204
+        receipt = client.post(context, json={}, headers=headers["role"]).json()
+        assert receipt["evidence_refs"][0][0] == "profile"
+        message = {"agent_id": "bot", "text": "已记下你偏好的那个称呼。",
+                   "context_token": receipt["context_token"], "source_refs": []}
+        assert client.put(f"{room}/messages/echo", json={**message, "evidence_refs": []},
+                          headers=headers["role"]).status_code == 403
+        assert client.put(f"{room}/messages/echo", json=message, headers=headers["role"]).status_code == 200
+        assert client.delete(f"{base}/profile/alias", headers=headers["owner"]).json()["deleted"]
+        result = client.post(context, json={}, headers=headers["role"]).json()
+        assert not json.loads(result["context"])["messages"]

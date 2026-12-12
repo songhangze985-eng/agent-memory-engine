@@ -301,6 +301,7 @@ def create_app(
     vfs_engine=None,
     unified_engine=None,
     conversation_tools=None,
+    conversation_tool_timeout=10.0,
 ):
     from agentmem_core.adapters.conversations import build_conversation_router
     from agentmem_core.adapters.http import build_unified_router
@@ -324,6 +325,7 @@ def create_app(
             unified = _get_unified(app)
             app.state.conversation_memory = ConversationMemory(
                 unified.store, tokenizer=unified.token_counter, tools=conversation_tools,
+                operation_lock=lock, tool_timeout=conversation_tool_timeout,
             )
         return app.state.conversation_memory
 

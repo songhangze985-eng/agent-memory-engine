@@ -6,9 +6,10 @@ from hashlib import sha256
 import json
 import re
 from secrets import token_hex
+from threading import RLock
 import time
 
-from agentmem_core.conversation_decisions import DecisionTool, ScopedTool, ToolScope
+from agentmem_core.conversation_decisions import DecisionTool, ScopedTool, ToolExecutionTimeout, ToolExecutor, ToolScope
 from agentmem_core.conversation_retrieval import canonical_json, lexical_score, pack_context, search_terms
 from agentmem_core.conversation_runtime import model_messages
 from agentmem_core.identifiers import compares_versions, extract_identifiers
@@ -100,6 +101,10 @@ CREATE TABLE IF NOT EXISTS chat_context_receipts (
     expires_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_receipt_expiry ON chat_context_receipts (owner_id, expires_at);
+CREATE TABLE IF NOT EXISTS chat_receipt_evidence (
+    token TEXT PRIMARY KEY REFERENCES chat_context_receipts(token) ON DELETE CASCADE,
+    data_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_memory_sources (
     owner_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -117,6 +122,20 @@ CREATE TABLE IF NOT EXISTS chat_reply_sources (
     message_id TEXT NOT NULL,
     PRIMARY KEY (owner_id, source_conversation_id, source_message_id, conversation_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS chat_reply_evidence (
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('memory', 'profile')),
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    evidence_key TEXT NOT NULL,
+    revision BIGINT NOT NULL,
+    explicit INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (owner_id, kind, scope_kind, scope_id, evidence_key, revision, conversation_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_reply_evidence_target
+    ON chat_reply_evidence (owner_id, conversation_id, message_id);
 CREATE TABLE IF NOT EXISTS chat_context_exclusions (
     owner_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -139,6 +158,22 @@ CREATE TABLE IF NOT EXISTS chat_decision_policies (
     tool_name TEXT NOT NULL,
     PRIMARY KEY (owner_id, conversation_id, agent_id)
 );
+CREATE TABLE IF NOT EXISTS chat_deleted_decision_declarations (
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    memory_key TEXT NOT NULL,
+    PRIMARY KEY (owner_id, conversation_id, message_id, memory_key)
+);
+CREATE TABLE IF NOT EXISTS chat_decision_jobs (
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    reservation TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (owner_id, conversation_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_decision_jobs_expiry ON chat_decision_jobs (owner_id, expires_at);
 CREATE TABLE IF NOT EXISTS chat_decision_messages (
     owner_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -205,7 +240,9 @@ def _context_message(row):
 
 
 class ConversationMemory:
-    def __init__(self, store, *, tokenizer=None, tools=None):
+    def __init__(self, store, *, tokenizer=None, tools=None, operation_lock=None, tool_timeout=10.0):
+        self._operation_lock = operation_lock if operation_lock is not None else RLock()
+        self._tool_executor = ToolExecutor(tool_timeout)
         self.tools = dict(tools or {})
         self.decision_memory_rules = {}
         for tool in self.tools.values():
@@ -225,7 +262,7 @@ class ConversationMemory:
 
     @contextmanager
     def _workspace(self, owner_id, *, create=False):
-        with self.store.transaction():
+        with self._operation_lock, self.store.transaction():
             if create:
                 self.db.execute(
                     """INSERT INTO chat_workspaces (owner_id, context_nonce) VALUES (?, ?)
@@ -409,7 +446,7 @@ class ConversationMemory:
                 conversation["kind"] == "private" or conversation["conversation_id"] in field["group_ids"]
             )
 
-        roots = set()
+        roots = self._profile_dependents(owner_id, previous, current, allowed)
         anchors = _anchors(previous["value"])
         rows = self.db.execute(
             "SELECT conversation_id, kind FROM chat_conversations WHERE owner_id=?", (owner_id,),
@@ -421,6 +458,20 @@ class ConversationMemory:
                     if allowed(previous, conversation, row["agent_id"]) and not allowed(current, conversation, row["agent_id"]):
                         roots.add((conv_id, row["message_id"]))
         return self._exclude_sources(owner_id, roots)
+
+    def _profile_dependents(self, owner_id, previous, current, allowed):
+        rows = self.db.execute(
+            """SELECT e.conversation_id, e.message_id, c.kind, m.agent_id
+               FROM chat_reply_evidence e
+               JOIN chat_messages m ON m.owner_id=e.owner_id AND m.conversation_id=e.conversation_id
+                 AND m.message_id=e.message_id
+               JOIN chat_conversations c ON c.owner_id=e.owner_id AND c.conversation_id=e.conversation_id
+               WHERE e.owner_id=? AND e.kind='profile' AND e.scope_kind='workspace' AND e.scope_id=?
+                 AND e.evidence_key=? AND e.revision<=? AND m.deleted=0""",
+            (owner_id, owner_id, previous["key"], previous["revision"]),
+        ).fetchall()
+        return {(row["conversation_id"], row["message_id"])
+                for row in rows if not allowed(current, row, row["agent_id"])}
 
     def _context_policy(self, owner_id, conversation_id, conversation, agent_id):
         floor = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
@@ -437,18 +488,20 @@ class ConversationMemory:
         versions = [(ns, key, self._revision(owner_id, ns, key)) for ns, key in sorted(dependencies)]
         versions.extend(("profile", field["key"], field["revision"]) for field in fields)
         version = sha256(canonical_json([floor, versions]).encode()).hexdigest()
-        return floor, role, [{"key": field["key"], "value": field["value"]} for field in fields], version
+        return floor, role, fields, version
 
     def _validate_receipt(self, owner_id, conversation_id, conversation, agent_id, token):
         _, role, _, version = self._context_policy(owner_id, conversation_id, conversation, agent_id)
         receipt = self.db.execute(
-            """SELECT version, sources_json FROM chat_context_receipts
-               WHERE token=? AND owner_id=? AND conversation_id=? AND agent_id=? AND expires_at>?""",
+            """SELECT r.version, r.sources_json, e.data_json FROM chat_context_receipts r
+               LEFT JOIN chat_receipt_evidence e ON e.token=r.token
+               WHERE r.token=? AND r.owner_id=? AND r.conversation_id=? AND r.agent_id=? AND r.expires_at>?""",
             (token, owner_id, conversation_id, agent_id, int(time.time())),
         ).fetchone()
         if receipt is None or receipt["version"] != version:
             raise ConversationConflict("context is stale or belongs to another role or conversation")
-        return role, json.loads(receipt["sources_json"])
+        evidence = json.loads(receipt["data_json"]) if receipt["data_json"] else {"evidence": [], "memory_sources": []}
+        return role, {"messages": json.loads(receipt["sources_json"]), **evidence}
 
     def _decision_policy(self, scope):
         row = self.db.execute(
@@ -501,9 +554,14 @@ class ConversationMemory:
             if (name not in role["tools"] or handler is None
                     or isinstance(handler, DecisionTool) or isinstance(self.tools.get(name), DecisionTool)):
                 raise PermissionError("tool is not authorized for general execution")
-            if isinstance(handler, ScopedTool):
-                return handler.run(scope, arguments)
-            return handler(arguments)
+        if isinstance(handler, ScopedTool):
+            result = self._tool_executor.run(handler.run, scope, arguments)
+        else:
+            result = self._tool_executor.run(handler, arguments)
+        with self._workspace(owner_id):
+            conversation = self._conversation(owner_id, conversation_id)
+            self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+        return result
 
     def _stored_message(self, owner_id, conversation_id, message_id):
         return self.db.execute(
@@ -513,9 +571,11 @@ class ConversationMemory:
         ).fetchone()
 
     def append_message(self, owner_id, conversation_id, message_id, *, text, agent_id=None, context_token=None,
-                       source_refs=None):
+                       source_refs=None, evidence_refs=None, trusted_evidence=True):
         if not text.strip():
             raise ValueError("message text must contain visible content")
+        if agent_id is None and (source_refs is not None or evidence_refs is not None):
+            raise ValueError("only role replies can cite context sources")
         with self._workspace(owner_id) as workspace:
             conversation = self._conversation(owner_id, conversation_id)
             first_seq = 1
@@ -533,20 +593,40 @@ class ConversationMemory:
                         or (previous["agent_id"], previous["body"]) != (agent_id, text)):
                     raise ConversationConflict("message ID is already in use")
                 return {"message_id": message_id, "seq": previous["seq"], "replayed": True}
-            sources = []
+            sources, evidence = [], []
             if agent_id is not None:
-                _, sources = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
-                if source_refs is not None:
-                    refs = {tuple(reference) for reference in source_refs}
-                    if not refs.issubset({tuple(source) for source in sources}):
-                        raise PermissionError("reply source was not visible in this context")
-                    sources = sorted(refs)
-            elif source_refs is not None:
-                raise ValueError("only role replies can cite context sources")
+                _, receipt = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+                sources = self._cited_sources(source_refs, receipt["messages"])
+                visible_evidence = receipt["evidence"]
+                if not trusted_evidence:
+                    evidence = visible_evidence
+                elif evidence_refs is None and source_refs is not None:
+                    # A legacy citation to a shared message may depend on any packed fact from it.
+                    cited_messages = {tuple(ref) for ref in sources}
+                    evidence = [ref for ref in visible_evidence if ref[0] == "profile"]
+                    evidence.extend(ref for ref, source in receipt["memory_sources"] if tuple(source) in cited_messages)
+                else:
+                    evidence = self._cited_sources(evidence_refs, visible_evidence)
+                selected = {tuple(ref) for ref in evidence}
+                sources = sorted(
+                    {tuple(ref) for ref in sources}
+                    | {tuple(source) for ref, source in receipt["memory_sources"] if tuple(ref) in selected}
+                )
             return self._write_message(owner_id, conversation_id, conversation, message_id, text, agent_id,
-                                       workspace["revision"], sources)
+                                       workspace["revision"], sources, evidence,
+                                       explicit_evidence=trusted_evidence and evidence_refs is not None)
 
-    def _write_message(self, owner_id, conversation_id, conversation, message_id, text, agent_id, revision, sources):
+    @staticmethod
+    def _cited_sources(cited, visible):
+        if cited is None:
+            return visible
+        references = {tuple(ref) for ref in cited}
+        if not references.issubset({tuple(ref) for ref in visible}):
+            raise PermissionError("reply source was not visible in this context")
+        return sorted(references)
+
+    def _write_message(self, owner_id, conversation_id, conversation, message_id, text, agent_id, revision, sources,
+                       evidence=(), *, explicit_evidence=False):
         seq = conversation["last_seq"] + 1
         self.db.execute(
             """INSERT INTO chat_messages (owner_id, conversation_id, message_id, seq, revision, agent_id, body, search_text)
@@ -565,6 +645,13 @@ class ConversationMemory:
                    ) VALUES (?, ?, ?, ?, ?)""",
                 [(owner_id, source_id, source_msg, conversation_id, message_id) for source_id, source_msg in sources],
             )
+        if evidence:
+            self.db.executemany(
+                """INSERT INTO chat_reply_evidence (
+                       owner_id, kind, scope_kind, scope_id, evidence_key, revision, explicit, conversation_id, message_id
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(owner_id, *ref, int(explicit_evidence), conversation_id, message_id) for ref in evidence],
+            )
         self._advance(owner_id, ("conversation", conversation_id))
         return {"message_id": message_id, "seq": seq, "replayed": False}
 
@@ -574,6 +661,13 @@ class ConversationMemory:
             original = self._stored_message(owner_id, conversation_id, message_id)
             if original is None or original["deleted"]:
                 return False
+            if original["agent_id"] is None and self.decision_memory_rules:
+                self.db.executemany(
+                    """INSERT INTO chat_deleted_decision_declarations (owner_id, conversation_id, message_id, memory_key)
+                       VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    [(owner_id, conversation_id, message_id, key)
+                     for key, tool in self.decision_memory_rules.items() if tool.subject(original["body"]) is not None],
+                )
             anchors = _anchors(original["body"])
             for row in self.db.execute(
                 """SELECT value FROM chat_memories WHERE owner_id=? AND source_conversation_id=?
@@ -669,7 +763,7 @@ class ConversationMemory:
             conversation = self._conversation(owner_id, conversation_id)
             role, sources = self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
             _, tool = self._decision_tool(scope, role)
-            if [conversation_id, source_message_id] not in sources:
+            if [conversation_id, source_message_id] not in sources["messages"]:
                 raise PermissionError("decision evidence was not visible in this context")
             source = self._memory_source(owner_id, conversation_id, source_message_id)
             value = self._source_subject(tool, source)
@@ -704,63 +798,143 @@ class ConversationMemory:
             visible = "chat_messages.conversation_id=? AND chat_messages.seq>=?"
             arguments = (scope.conversation_id, first_seq)
         rows = self.db.execute(
-            f"""SELECT body FROM chat_messages
+            f"""SELECT body, deleted, ({_VISIBLE_MESSAGE}) AS visible
+                FROM chat_messages
                 JOIN chat_conversations c ON c.owner_id=chat_messages.owner_id
                   AND c.conversation_id=chat_messages.conversation_id
                 WHERE chat_messages.owner_id=? AND chat_messages.agent_id IS NULL
-                  AND chat_messages.revision>? AND chat_messages.deleted=0 AND {visible} AND {_VISIBLE_MESSAGE}
+                  AND chat_messages.revision>? AND {visible}
+                  AND (chat_messages.deleted=0 OR EXISTS (
+                      SELECT 1 FROM chat_deleted_decision_declarations d
+                      WHERE d.owner_id=chat_messages.owner_id AND d.conversation_id=chat_messages.conversation_id
+                        AND d.message_id=chat_messages.message_id AND d.memory_key=?
+                  ))
                 ORDER BY chat_messages.revision DESC""",
-            (scope.owner_id, fact["revision"], *arguments),
+            (scope.owner_id, fact["revision"], *arguments, tool.memory_key),
         )
         for row in rows:
+            if row["deleted"]:
+                return True
             value = tool.subject(row["body"])
             if value is not None:
-                return value != fact["value"]
+                return not row["visible"] or value != fact["value"]
         return False
+
+    def _decision_input(self, scope, conversation, first_seq, tool):
+        fact = self._decision_evidence(scope, conversation, first_seq, tool)
+        pending_change = fact is not None and self._has_unconfirmed_change(scope, conversation, first_seq, fact, tool)
+        return (dict(fact) if fact is not None else None), pending_change
+
+    def _decision_replay(self, scope, conversation, message_id, previous, first_seq, tool_name, tool):
+        owner_id, conversation_id = scope.owner_id, scope.conversation_id
+        marker = self.db.execute(
+            """SELECT tool_name FROM chat_decision_messages
+               WHERE owner_id=? AND conversation_id=? AND message_id=?""",
+            (owner_id, conversation_id, message_id),
+        ).fetchone()
+        if (marker is None or marker["tool_name"] != tool_name or previous["agent_id"] != scope.agent_id
+                or previous["deleted"] or previous["seq"] < first_seq
+                or self._excluded(owner_id, conversation_id, message_id)):
+            raise ConversationConflict("decision message ID is already in use or unavailable")
+        outcome = json.loads(previous["body"])
+        if outcome["decision"] != "WAIT":
+            fact, pending_change = self._decision_input(scope, conversation, first_seq, tool)
+            if pending_change or fact is None or fact["value"] != outcome["subject"]:
+                raise ConversationConflict("decision evidence is no longer current")
+            source = self.db.execute(
+                """SELECT 1 FROM chat_reply_sources WHERE owner_id=? AND conversation_id=? AND message_id=?
+                   AND source_conversation_id=? AND source_message_id=?""",
+                (owner_id, conversation_id, message_id, fact["source_conversation_id"], fact["source_message_id"]),
+            ).fetchone()
+            if source is None:
+                raise ConversationConflict("decision evidence is no longer current")
+        return {"message_id": message_id, "seq": previous["seq"], "replayed": True, "outcome": outcome}
 
     def publish_decision(self, owner_id, conversation_id, agent_id, message_id, context_token):
         scope = ToolScope(owner_id, conversation_id, agent_id)
-        with self._workspace(owner_id) as workspace:
-            conversation = self._conversation(owner_id, conversation_id)
-            first_seq = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
-            tool_name, tool = self._decision_tool(scope, self._role(owner_id, agent_id))
-            previous = self._stored_message(owner_id, conversation_id, message_id)
-            if previous is not None:
-                marker = self.db.execute(
-                    """SELECT tool_name FROM chat_decision_messages
-                       WHERE owner_id=? AND conversation_id=? AND message_id=?""",
-                    (owner_id, conversation_id, message_id),
-                ).fetchone()
-                if (marker is None or marker["tool_name"] != tool_name or previous["agent_id"] != agent_id
-                        or previous["deleted"] or previous["seq"] < first_seq
-                        or self._excluded(owner_id, conversation_id, message_id)):
-                    raise ConversationConflict("decision message ID is already in use or unavailable")
-                return {"message_id": message_id, "seq": previous["seq"], "replayed": True,
-                        "outcome": json.loads(previous["body"])}
-            self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
-            fact = self._decision_evidence(scope, conversation, first_seq, tool)
-            if fact is not None and self._has_unconfirmed_change(scope, conversation, first_seq, fact, tool):
+        identity = (owner_id, conversation_id, message_id)
+        reservation = token_hex(16)
+        deadline = time.monotonic() + self._tool_executor.timeout + 1
+        while True:
+            with self._workspace(owner_id):
+                conversation = self._conversation(owner_id, conversation_id)
+                first_seq = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
+                tool_name, tool = self._decision_tool(scope, self._role(owner_id, agent_id))
+                previous = self._stored_message(owner_id, conversation_id, message_id)
+                if previous is not None:
+                    return self._decision_replay(scope, conversation, message_id, previous, first_seq, tool_name, tool)
+                self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+                now = time.time()
+                self.db.execute("DELETE FROM chat_decision_jobs WHERE owner_id=? AND expires_at<=?", (owner_id, now))
+                claimed = self.db.execute(
+                    """INSERT INTO chat_decision_jobs (owner_id, conversation_id, message_id, reservation, expires_at)
+                       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (*identity, reservation, now + self._tool_executor.timeout + 2),
+                ).rowcount == 1
+                if claimed:
+                    fact, pending_change = self._decision_input(scope, conversation, first_seq, tool)
+            if claimed:
+                break
+            if time.monotonic() >= deadline:
+                raise ToolExecutionTimeout("decision publication is still in progress")
+            time.sleep(0.02)
+
+        try:
+            if pending_change:
                 outcome = {"decision": "WAIT", "subject": None, "reason_code": "UNCONFIRMED_CHANGE",
                            "reason": "存在更新的用户声明，等待确认。"}
-                fact = None
+            elif fact is None:
+                outcome = tool.evaluate(scope, None)
             else:
-                outcome = tool.evaluate(scope, fact["value"] if fact is not None else None)
-            sources = [(fact["source_conversation_id"], fact["source_message_id"])] if fact is not None else []
-            published = self._write_message(owner_id, conversation_id, conversation, message_id,
-                                            canonical_json(outcome), agent_id, workspace["revision"], sources)
-            self.db.execute(
-                """INSERT INTO chat_decision_messages (owner_id, conversation_id, message_id, tool_name)
-                   VALUES (?, ?, ?, ?)""",
-                (owner_id, conversation_id, message_id, tool_name),
-            )
-            return {**published, "outcome": outcome}
+                outcome = self._tool_executor.run(tool.evaluate, scope, fact["value"])
+            with self._workspace(owner_id) as workspace:
+                conversation = self._conversation(owner_id, conversation_id)
+                first_seq = self._audience_floor(owner_id, conversation_id, conversation, agent_id)
+                self._validate_receipt(owner_id, conversation_id, conversation, agent_id, context_token)
+                current_name, current_tool = self._decision_tool(scope, self._role(owner_id, agent_id))
+                if (current_name != tool_name or current_tool is not tool
+                        or self._decision_input(scope, conversation, first_seq, tool) != (fact, pending_change)):
+                    raise ConversationConflict("decision evidence changed during tool execution")
+                claimed = self.db.execute(
+                    """SELECT 1 FROM chat_decision_jobs WHERE owner_id=? AND conversation_id=?
+                       AND message_id=? AND reservation=? AND expires_at>?""",
+                    (*identity, reservation, time.time()),
+                ).fetchone()
+                if claimed is None:
+                    raise ConversationConflict("decision publication reservation expired")
+                sources = []
+                evidence = []
+                if fact is not None and not pending_change:
+                    sources = [(fact["source_conversation_id"], fact["source_message_id"])]
+                    evidence = [("memory", conversation["kind"], conversation["agent_id"] or conversation_id,
+                                 tool.memory_key, fact["revision"])]
+                published = self._write_message(owner_id, conversation_id, conversation, message_id,
+                                                canonical_json(outcome), agent_id, workspace["revision"], sources, evidence,
+                                                explicit_evidence=True)
+                self.db.execute(
+                    """INSERT INTO chat_decision_messages (owner_id, conversation_id, message_id, tool_name)
+                       VALUES (?, ?, ?, ?)""",
+                    (*identity, tool_name),
+                )
+                return {**published, "outcome": outcome}
+        finally:
+            with self._workspace(owner_id):
+                self.db.execute(
+                    """DELETE FROM chat_decision_jobs WHERE owner_id=? AND conversation_id=?
+                       AND message_id=? AND reservation=?""",
+                    (*identity, reservation),
+                )
 
     def _bot_copies(self, owner_id, conversation_id, anchors, *, after_revision=0):
         if not anchors:
             return []
         rows = self.db.execute(
             f"""SELECT message_id, agent_id, body FROM chat_messages WHERE owner_id=? AND conversation_id=?
-                AND revision>? AND agent_id IS NOT NULL AND deleted=0 AND {_VISIBLE_MESSAGE}""",
+                AND revision>? AND agent_id IS NOT NULL AND deleted=0 AND {_VISIBLE_MESSAGE}
+                AND NOT EXISTS (
+                    SELECT 1 FROM chat_reply_evidence e WHERE e.owner_id=chat_messages.owner_id
+                      AND e.conversation_id=chat_messages.conversation_id AND e.message_id=chat_messages.message_id AND e.explicit=1
+                )""",
             (owner_id, conversation_id, after_revision),
         ).fetchall()
         return [row for row in rows if _contains_anchor(row["body"], anchors)]
@@ -839,7 +1013,11 @@ class ConversationMemory:
                 return False
             current_source = (current["source_conversation_id"], current["source_message_id"])
             sources = self._recorded_sources(identity) | {current_source}
-            revoked = set()
+            revoked = {(row["conversation_id"], row["message_id"]) for row in self.db.execute(
+                """SELECT conversation_id, message_id FROM chat_reply_evidence
+                   WHERE owner_id=? AND kind='memory' AND scope_kind=? AND scope_id=? AND evidence_key=?""",
+                identity,
+            ).fetchall()}
             confirmed_anchors = _anchors(current["value"])
             for source in sources:
                 siblings = self.db.execute(
@@ -853,13 +1031,6 @@ class ConversationMemory:
                     if original is not None:
                         retained = set().union(*(_anchors(sibling["value"]) for sibling in siblings))
                         anchors.update({item.ident_norm for item in extract_identifiers(original["body"])} - retained)
-                for sibling in siblings:
-                    if _contains_anchor(sibling["value"], confirmed_anchors):
-                        self.db.execute(
-                            """UPDATE chat_memories SET value='', search_text='', deleted=1, revision=?
-                               WHERE owner_id=? AND kind=? AND scope_id=? AND memory_key=?""",
-                            (workspace["revision"] + 1, *identity[:3], sibling["memory_key"]),
-                        )
                 # A shared raw declaration can contain independent confirmed facts.
                 # Suppress that raw text while retaining siblings and their unrelated replies.
                 if not siblings:
@@ -886,7 +1057,7 @@ class ConversationMemory:
             ) THEN 2 ELSE 0 END"""
         # Restrict the candidate set by owner, scope, and provenance sequence in SQL.
         rows = self.db.execute(
-            f"""SELECT key, value, source_conversation_id, source_message_id FROM (
+            f"""SELECT key, value, source_conversation_id, source_message_id, revision FROM (
                     SELECT memory_key AS key, value, source_conversation_id, source_message_id,
                            revision, ({score}{pinned}) AS score FROM (
                         SELECT m.*, m.search_text || COALESCE((
@@ -996,13 +1167,25 @@ class ConversationMemory:
                 recent = [turn for turn in recent if current(turn)]
                 history = [turn for turn in history if current(turn)]
 
+            memory_versions = {item["key"]: item.pop("revision") for item in memories}
+            profile_versions = {item["key"]: item["revision"] for item in profile}
+            profile_values = [{"key": item["key"], "value": item["value"]} for item in profile]
             packet, serialized = pack_context(
-                role, profile, memories, history, recent, token_budget, count=self.count_tokens,
+                role, profile_values, memories, history, recent, token_budget, count=self.count_tokens,
+            )
+            evidence = sorted(
+                [("memory", kind, scope_id, item["key"], memory_versions[item["key"]]) for item in packet["memories"]]
+                + [("profile", "workspace", owner_id, item["key"], profile_versions[item["key"]])
+                   for item in packet["profile"]]
             )
             sources = {
                 (conversation_id, item["message_id"]) for name in ("history", "messages") for item in packet[name]
             }
             sources.update((item["source_conversation_id"], item["source_message_id"]) for item in packet["memories"])
+            memory_sources = [
+                (("memory", kind, scope_id, item["key"], memory_versions[item["key"]]),
+                 (item["source_conversation_id"], item["source_message_id"])) for item in packet["memories"]
+            ]
             if include_prompt:
                 sources.add((conversation_id, user_message["message_id"]))
             decision_tool = self._decision_policy(ToolScope(owner_id, conversation_id, agent_id))
@@ -1015,11 +1198,17 @@ class ConversationMemory:
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (token, owner_id, conversation_id, agent_id, version, canonical_json(sorted(sources)), now + _RECEIPT_TTL),
             )
+            if evidence:
+                self.db.execute(
+                    "INSERT INTO chat_receipt_evidence (token, data_json) VALUES (?, ?)",
+                    (token, canonical_json({"evidence": evidence, "memory_sources": memory_sources})),
+                )
         return {
             "context": serialized,
             "context_token": token,
             "token_count": self.count_tokens(serialized),
             "tokenizer": self.tokenizer_name,
+            "evidence_refs": evidence,
             **({"decision_tool": decision_tool} if decision_tool else {}),
             **({"model_messages": model_messages(packet, user_message["body"])} if include_prompt else {}),
         }

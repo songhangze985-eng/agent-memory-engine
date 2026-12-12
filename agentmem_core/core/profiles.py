@@ -326,22 +326,28 @@ def _profile_from_dict(data: dict[str, Any]) -> MemoryProfile:
     )
 
 
-def load_profile(spec: str | Path | MemoryProfile | None = None) -> MemoryProfile:
+def load_profile(spec: str | Path | MemoryProfile | None = None, *, allow_path: bool = True) -> MemoryProfile:
     """Load a declarative MemoryProfile by preset name, YAML/JSON path, or existing instance."""
     if isinstance(spec, MemoryProfile):
         return spec
     if spec is None:
-        return load_profile("conversational")
+        return load_profile("conversational", allow_path=False)
 
-    path_candidate = Path(spec)
-    if path_candidate.is_file():
-        text = path_candidate.read_text(encoding="utf-8")
-        if path_candidate.suffix.casefold() == ".json":
-            return _profile_from_dict(json.loads(text))
-        return _profile_from_dict(parse_simple_yaml(text))
+    if allow_path:
+        path_candidate = Path(spec)
+        if path_candidate.is_file():
+            text = path_candidate.read_text(encoding="utf-8")
+            if path_candidate.suffix.casefold() == ".json":
+                return _profile_from_dict(json.loads(text))
+            return _profile_from_dict(parse_simple_yaml(text))
 
-    raw_name = str(spec).strip()
-    canonical = _PROFILE_ALIASES.get(raw_name.casefold(), raw_name.casefold())
+    raw_name = str(spec).strip().casefold()
+    canonical = _PROFILE_ALIASES.get(raw_name, raw_name)
+    if not allow_path and (
+        not canonical or len(canonical) > 128
+        or any(not (char.isascii() and (char.isalnum() or char in "_-")) for char in canonical)
+    ):
+        raise ValueError("unknown memory profile")
     pdir = profiles_dir()
     if pdir is not None:
         for suffix in (".yaml", ".yml", ".json"):
