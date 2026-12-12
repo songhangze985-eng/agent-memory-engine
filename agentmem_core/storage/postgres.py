@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -491,6 +492,12 @@ class PostgresStore(RawFirstStore):
             "lexical": lex,
             "degraded": vec == "sql-array",
         }
+
+    def next_rule_id(self) -> str:
+        return f"r_{uuid.uuid4().hex}"
+
+    def _vector_storage_value(self, array):
+        return array.tolist()
 
     # ---- PostgreSQL-native Table 3 (memory_fts) upsert & search ----
 

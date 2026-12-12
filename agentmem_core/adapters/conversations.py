@@ -5,11 +5,16 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from agentmem_core.conversation_decisions import ToolExecutionTimeout
 from agentmem_core.conversations import ConversationConflict, ConversationNotFound
 
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=16000)]
+EvidenceReference = tuple[
+    Literal["memory", "profile"], Literal["private", "group", "workspace"],
+    Identifier, Identifier, Annotated[int, Field(strict=True, ge=0)],
+]
 
 
 class Body(BaseModel):
@@ -43,6 +48,7 @@ class Message(Body):
     agent_id: Identifier | None = None
     context_token: str | None = Field(default=None, max_length=64)
     source_refs: list[tuple[Identifier, Identifier]] | None = Field(default=None, max_length=128)
+    evidence_refs: list[EvidenceReference] | None = Field(default=None, max_length=4096)
 
 
 class Memory(Body):
@@ -81,7 +87,7 @@ def build_conversation_router(get_memory, lock, *, auth_required):
     router = APIRouter(prefix="/v3/workspaces/{owner_id}", tags=["conversation memory"])
 
     @contextmanager
-    def access(request, owner_id, agent_id=None):
+    def access(request, owner_id, agent_id=None, *, hold_lock=True):
         if not auth_required:
             raise HTTPException(401, "workspace API requires bearer credentials", headers={"WWW-Authenticate": "Bearer"})
         principal = request.state.principal
@@ -92,13 +98,19 @@ def build_conversation_router(get_memory, lock, *, auth_required):
                 raise HTTPException(403, "role or owner access required")
         try:
             with lock:
-                yield get_memory(request.app)
+                memory = get_memory(request.app)
+                if hold_lock:
+                    yield memory
+                    return
+            yield memory
         except ConversationNotFound as exc:
             raise HTTPException(404, str(exc)) from exc
         except ConversationConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
+        except ToolExecutionTimeout as exc:
+            raise HTTPException(503, str(exc)) from exc
 
     @router.put("/roles/{agent_id}", status_code=204)
     def put_role(request: Request, owner_id: Identifier, agent_id: Identifier, body: Role):
@@ -133,7 +145,12 @@ def build_conversation_router(get_memory, lock, *, auth_required):
     @router.put("/conversations/{conversation_id}/messages/{message_id}")
     def append_message(request: Request, owner_id: Identifier, conversation_id: Identifier, message_id: Identifier, body: Message):
         with access(request, owner_id, body.agent_id) as memory:
-            return memory.append_message(owner_id, conversation_id, message_id, **body.model_dump())
+            principal = request.state.principal
+            trusted_evidence = principal.is_admin or principal.allowed_agent_ids is None
+            if not trusted_evidence and body.evidence_refs is not None:
+                raise HTTPException(403, "only workspace owners can select evidence references")
+            return memory.append_message(owner_id, conversation_id, message_id, trusted_evidence=trusted_evidence,
+                                         **body.model_dump())
 
     @router.delete("/conversations/{conversation_id}/messages/{message_id}")
     def delete_message(request: Request, owner_id: Identifier, conversation_id: Identifier, message_id: Identifier):
@@ -157,7 +174,7 @@ def build_conversation_router(get_memory, lock, *, auth_required):
 
     @router.post("/conversations/{conversation_id}/roles/{agent_id}/tools")
     def dispatch(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier, body: ToolCall):
-        with access(request, owner_id, agent_id) as memory:
+        with access(request, owner_id, agent_id, hold_lock=False) as memory:
             result = memory.dispatch_tool(owner_id, conversation_id, agent_id, **body.model_dump())
             return {"result": result}
 
@@ -176,7 +193,7 @@ def build_conversation_router(get_memory, lock, *, auth_required):
     @router.put("/conversations/{conversation_id}/roles/{agent_id}/decisions/{message_id}")
     def decision(request: Request, owner_id: Identifier, conversation_id: Identifier, agent_id: Identifier,
                  message_id: Identifier, body: DecisionRequest):
-        with access(request, owner_id, agent_id) as memory:
+        with access(request, owner_id, agent_id, hold_lock=False) as memory:
             return memory.publish_decision(owner_id, conversation_id, agent_id, message_id, body.context_token)
 
     return router

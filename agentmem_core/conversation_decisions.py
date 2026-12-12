@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
+from threading import BoundedSemaphore, Thread
 from types import MappingProxyType
 from typing import Any
 
@@ -30,6 +33,41 @@ class Decision(str, Enum):
 class DecisionResult:
     decision: Decision
     reason_code: str
+
+
+class ToolExecutionTimeout(TimeoutError):
+    pass
+
+
+class ToolExecutor:
+    def __init__(self, timeout: float, capacity: int = 8):
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("tool timeout must be positive and finite")
+        self.timeout = timeout
+        self._slots = BoundedSemaphore(capacity)
+
+    def run(self, callback, *args):
+        if not self._slots.acquire(blocking=False):
+            raise ToolExecutionTimeout("tool executor is at capacity")
+        future = Future()
+
+        def invoke():
+            try:
+                future.set_result(callback(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+            finally:
+                self._slots.release()
+
+        worker = Thread(target=invoke, name="workspace-tool", daemon=True)
+        try:
+            worker.start()
+        except BaseException:
+            self._slots.release()
+            raise
+        if not wait((future,), timeout=self.timeout).done:
+            raise ToolExecutionTimeout("tool execution timed out")
+        return future.result()
 
 
 @dataclass(frozen=True)

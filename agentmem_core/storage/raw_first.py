@@ -1175,16 +1175,7 @@ class RawFirstStore(WorkspaceStateMixin):
         derived_json = json.dumps([str(x) for x in derived_from_ids], ensure_ascii=False)
         tids_json = json.dumps(list(dict.fromkeys(str(x) for x in source_transcript_ids if x)), ensure_ascii=False)
         tc_json = json.dumps(list(dict.fromkeys(str(x) for x in tool_call_ids if x)), ensure_ascii=False)
-        self.conn.execute(
-            """INSERT INTO memory_rules(
-                   id, user_id, agent_id, session_id, kind, memory_type, epistemic_scope,
-                   scope_key, override_key, vfs_path, parent_path, title, plain, index_summary,
-                   trigger_text, confidence, verification_status, salience_tag, always_active,
-                   staleness_status, stale_reason, stale_detected_at, version, status,
-                   batch_id, snapshot_of, source_turn_ids, derived_from_ids, source_transcript_ids,
-                   tool_call_ids, event_time_start, ingest_time, mention_time, valid_from, valid_until, expires_at,
-                   occurrence_start, occurrence_end, is_constraint, is_stale, root_fact_id, supersedes_id, created_at, updated_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        update_existing = """
                ON CONFLICT (id) DO UPDATE SET
                    kind=excluded.kind,
                    memory_type=excluded.memory_type,
@@ -1211,7 +1202,20 @@ class RawFirstStore(WorkspaceStateMixin):
                    source_transcript_ids=excluded.source_transcript_ids,
                    tool_call_ids=excluded.tool_call_ids,
                    supersedes_id=excluded.supersedes_id,
-                   updated_at=excluded.updated_at""",
+                   updated_at=excluded.updated_at
+               WHERE memory_rules.user_id=excluded.user_id AND memory_rules.agent_id=excluded.agent_id
+                 AND memory_rules.session_id=excluded.session_id""" if rule_id is not None else ""
+        write = self.conn.execute(
+            f"""INSERT INTO memory_rules(
+                   id, user_id, agent_id, session_id, kind, memory_type, epistemic_scope,
+                   scope_key, override_key, vfs_path, parent_path, title, plain, index_summary,
+                   trigger_text, confidence, verification_status, salience_tag, always_active,
+                   staleness_status, stale_reason, stale_detected_at, version, status,
+                   batch_id, snapshot_of, source_turn_ids, derived_from_ids, source_transcript_ids,
+                   tool_call_ids, event_time_start, ingest_time, mention_time, valid_from, valid_until, expires_at,
+                   occurrence_start, occurrence_end, is_constraint, is_stale, root_fact_id, supersedes_id, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               {update_existing}""",
             (
                 rid,
                 user_id,
@@ -1259,6 +1263,8 @@ class RawFirstStore(WorkspaceStateMixin):
                 now,
             ),
         )
+        if write.rowcount == 0:
+            raise ValueError("rule ID belongs to another owner or session")
         if index_search and status != "snapshot" and plain.strip():
             eff_title = "" if (not title or plain.startswith(title)) else title
             full_idx = " ".join(p for p in (eff_title, trigger_text, plain) if p).strip()
@@ -1653,6 +1659,9 @@ class RawFirstStore(WorkspaceStateMixin):
 
     # ---- Table 4: memory_vectors (unified vector store for raw_turns + memory_rules) ----
 
+    def _vector_storage_value(self, array):
+        return array.tobytes()
+
     def upsert_vector(
         self,
         doc_id: str,
@@ -1682,7 +1691,7 @@ class RawFirstStore(WorkspaceStateMixin):
                    dim=excluded.dim,
                    vec=excluded.vec,
                    model_name=excluded.model_name""",
-            (doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, int(arr.size), arr.tobytes(), model_name),
+            (doc_id, doc_type, user_id, agent_id, session_id, scope_key, occurrence_start, int(arr.size), self._vector_storage_value(arr), model_name),
         )
         arr_f32 = arr.astype(np.float32, copy=False)
         if self.lance_dir is not None:

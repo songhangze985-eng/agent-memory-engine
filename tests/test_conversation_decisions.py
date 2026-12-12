@@ -368,3 +368,87 @@ def test_only_server_decisions_have_a_timeline_marker(decisions):
     assert "decision_tool" not in packet["messages"][-1]
     verified = next(row for row in packet["history"] if row["message_id"] == "verified")
     assert verified["decision_tool"] == REVIEW and json.loads(verified["text"]) == outcome
+
+
+@pytest.mark.parametrize("withdrawal", ["forget-companion-fact", "delete-message"])
+def test_newer_declaration_withdrawal_does_not_reactivate_an_older_approval(decisions, withdrawal):
+    memory, calls = decisions
+    declare(memory, "capture", "old", "REV-141")
+    collect(memory, "capture", "old")
+    token = receipt(memory)
+    assert memory.publish_decision("alice", "execute", "review", "old-decision", token)["outcome"]["decision"] == "ALLOW"
+
+    declare(memory, "capture", "new", "REV-258")
+    if withdrawal == "forget-companion-fact":
+        memory.put_memory("alice", "capture", "user_note", value="请稍后核查", source_message_id="new")
+        assert memory.delete_memory("alice", "capture", "user_note")
+    else:
+        assert memory.delete_message("alice", "capture", "new")
+
+    fresh = receipt(memory)
+    with pytest.raises(ConversationConflict, match="no longer current"):
+        memory.publish_decision("alice", "execute", "review", "old-decision", fresh)
+    result = memory.publish_decision("alice", "execute", "review", "new-decision", fresh)
+    assert result["outcome"]["reason_code"] == "UNCONFIRMED_CHANGE"
+    assert len(calls) == 1
+    declare(memory, "capture", "confirmed", "REV-258")
+    collect(memory, "capture", "confirmed")
+    decision = memory.publish_decision("alice", "execute", "review", "confirmed-decision", receipt(memory))
+    assert decision["outcome"]["decision"] == "BLOCK"
+
+
+def test_decision_discards_tool_result_when_another_private_chat_changes_the_basis(decisions):
+    from threading import Event
+
+    memory, calls = decisions
+    started, release = Event(), Event()
+
+    def slow_review(scope, subject):
+        calls.append((scope, subject))
+        started.set()
+        assert release.wait(5)
+        return DecisionResult(Decision.ALLOW, "REVIEWED")
+
+    memory.tools[REVIEW] = memory.decision_memory_rules[KEY] = review_tool(slow_review)
+    declare(memory, "capture", "old", "REV-141")
+    collect(memory, "capture", "old")
+    token = receipt(memory)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = pool.submit(memory.publish_decision, "alice", "execute", "review", "decision", token)
+        try:
+            assert started.wait(3)
+            change = pool.submit(declare, memory, "capture", "new", "REV-258")
+            change.result(timeout=3)
+        finally:
+            release.set()
+        with pytest.raises(ConversationConflict, match="changed during tool execution"):
+            result.result(timeout=3)
+    assert "decision" not in [msg["message_id"] for msg in
+                              json.loads(memory.context("alice", "execute", "review")["context"])["messages"]]
+    assert len(calls) == 1
+
+
+def test_timeout_does_not_publish_late_decision(decisions):
+    from threading import Event
+
+    from agentmem_core.conversation_decisions import ToolExecutionTimeout
+
+    memory, _ = decisions
+    entered, release = Event(), Event()
+
+    def slow_review(_scope, _subject):
+        entered.set()
+        assert release.wait(5)
+        return DecisionResult(Decision.ALLOW, "REVIEWED")
+
+    memory.tools[REVIEW] = memory.decision_memory_rules[KEY] = review_tool(slow_review)
+    memory._tool_executor.timeout = 0.1
+    declare(memory, "capture", "old", "REV-141")
+    collect(memory, "capture", "old")
+    try:
+        with pytest.raises(ToolExecutionTimeout, match="timed out"):
+            memory.publish_decision("alice", "execute", "review", "decision", receipt(memory))
+        assert entered.is_set()
+    finally:
+        release.set()
+    assert not json.loads(memory.context("alice", "execute", "review")["context"])["messages"]
