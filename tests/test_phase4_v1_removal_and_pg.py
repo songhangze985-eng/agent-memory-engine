@@ -334,6 +334,7 @@ def test_postgres_ddl_aligned_strictly_to_6_plus_1():
 
 def test_server_releases_lock_across_slow_llm_io_and_serves_v1_tasks(tmp_path):
     pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from agentmem_core.server import create_app
 

@@ -62,6 +62,8 @@ def test_fastapi_and_urllib_client(monkeypatch):
 def test_http_tools_use_registered_profiles_and_refuse_machine_paths(tmp_path, monkeypatch):
     from pathlib import Path
 
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
     from agentmem_core.core.profiles import load_profile
