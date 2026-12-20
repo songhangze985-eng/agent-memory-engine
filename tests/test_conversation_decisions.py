@@ -258,6 +258,7 @@ def test_decision_http_sandbox_and_cross_workspace_boundary(tmp_path, use_os_san
     import sys
 
     pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from agentmem_core.server import create_app
 

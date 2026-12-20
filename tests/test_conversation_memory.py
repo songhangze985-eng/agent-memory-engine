@@ -181,6 +181,7 @@ def test_concurrent_message_replays_remain_idempotent(workspace_store):
 
 def test_workspace_http_auth_and_normal_flow(tmp_path):
     pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from agentmem_core.server import create_app
 
@@ -308,6 +309,7 @@ def test_http_tool_grants_and_os_sandbox(tmp_path):
     import sys
 
     pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from agentmem_core.server import create_app
 
@@ -607,6 +609,8 @@ def test_rule_ids_are_unique_across_connections_and_conflicts_preserve_ownership
 def test_slow_http_tool_releases_other_workspaces_and_rechecks_grants(tmp_path):
     from threading import Event
 
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
     from agentmem_core.conversation_decisions import ScopedTool
@@ -644,6 +648,8 @@ def test_slow_http_tool_releases_other_workspaces_and_rechecks_grants(tmp_path):
 
 
 def test_role_credentials_cannot_omit_received_profile_evidence(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
     from agentmem_core.server import create_app

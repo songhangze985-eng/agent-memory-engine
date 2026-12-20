@@ -161,6 +161,7 @@ def test_decision_tool_rejects_reserved_reason_codes_and_invalid_outcomes():
 
 def test_workspace_http_routes_reject_unauthenticated_and_extra_fields():
     pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from agentmem_core.server import create_app
 
